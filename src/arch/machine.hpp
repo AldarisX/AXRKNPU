@@ -1,0 +1,285 @@
+// machine.hpp - SoC profiles and architecture-specific operator encoding
+#pragma once
+
+#include "rknpu/capability.hpp"
+#include "rknpu/types.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+namespace rknpu {
+
+class Buffer;
+class Program;
+
+namespace arch {
+
+enum class Activation {
+    None,
+    SiLU,
+};
+
+// One dense or depthwise convolution. The architecture backend validates the
+// combination of geometry, dtype and buffer layouts against its own hardware
+// constraints before emitting tasks.
+struct Conv2dJob {
+    const Buffer* input = nullptr;
+    const Buffer* weight = nullptr;
+    const Buffer* output = nullptr;
+    const Buffer* bias = nullptr;  // one FP32 value per output channel, or null
+    uint32_t h = 0;
+    uint32_t w = 0;
+    uint32_t cin = 0;
+    uint32_t cout = 0;
+    uint32_t kernel = 0;
+    uint32_t stride = 0;
+    uint32_t pad_top = 0;
+    uint32_t pad_bottom = 0;
+    uint32_t pad_left = 0;
+    uint32_t pad_right = 0;
+    bool depthwise = false;
+    Activation activation = Activation::None;
+    FeatureLayout input_layout = FeatureLayout::Compact;
+    // First-layer compact C=3 path: input is NHWC FP16 with rows stored as
+    // ceil(3W/4) groups of four elements; weight is [N/8][tap][8][4] FP16
+    // (C padded with zero).
+    bool compact_c3 = false;
+};
+
+struct MatMulJob {
+    const Buffer* input = nullptr;
+    const Buffer* weight = nullptr;
+    const Buffer* output = nullptr;
+    uint32_t m = 0;
+    uint32_t k = 0;
+    uint32_t n = 0;
+    // false: A is normal row-major [M,K] FP16; true: A is native
+    // [K/4][M][4] FP16 (equivalent to feature [C=K,H=M,W=1]).
+    bool a_native = false;
+    // Native-A storage stride in pixels per channel group. 0 means the
+    // compact development layout stride M; public Feature tensors pass
+    // align4(M) to account for plane padding.
+    uint32_t a_storage_stride = 0;
+    // The result is always an FP16 Feature [C=N,H=M,W=1]
+    // ([N/4][align4(M)][4]) holding (A*B)^T.
+};
+
+// Device-side layout conversion for MatMul B. The source is a contiguous FP16
+// [N,K] matrix (i.e. B^T in normal layout); the destination is the native
+// [N/8][K/16][8][16] B layout.
+struct MatMulBPackJob {
+    const Buffer* transposed = nullptr;
+    const Buffer* native_b = nullptr;
+    uint32_t k = 0;
+    uint32_t n = 0;
+};
+
+// Device-side transpose between the feature [C/4][H][W][4] layout and a
+// contiguous normal FP16 [T][C] matrix (T = H*W); normal[t,c] = feature[c,h,w]
+// with t = h*W+w. FeatureToNormal writes one DPU task per token; NormalToFeature
+// writes one DPU task per 4-channel feature group.
+enum class LayoutTransformDirection { FeatureToNormal, NormalToFeature };
+
+struct LayoutTransformJob {
+    const Buffer* feature = nullptr;
+    const Buffer* normal = nullptr;
+    uint32_t c = 0;
+    uint32_t t = 0;
+    LayoutTransformDirection direction = LayoutTransformDirection::FeatureToNormal;
+};
+
+// Logical transpose of a Feature tensor: input [C][H][W] (T=H*W) ->
+// output [T][C][1], output[t][c] = input[c][h][w] for t=h*W+w.
+struct FeatureTransposeJob {
+    const Buffer* input = nullptr;
+    const Buffer* output = nullptr;
+    uint32_t c = 0;
+    uint32_t t = 0;
+};
+
+enum class PoolMode {
+    Max,
+};
+
+struct Pool2dJob {
+    const Buffer* input = nullptr;
+    const Buffer* output = nullptr;
+    uint32_t h = 0;
+    uint32_t w = 0;
+    uint32_t c = 0;
+    uint32_t kernel_h = 0;
+    uint32_t kernel_w = 0;
+    uint32_t stride_h = 0;
+    uint32_t stride_w = 0;
+    uint32_t pad_top = 0;
+    uint32_t pad_bottom = 0;
+    uint32_t pad_left = 0;
+    uint32_t pad_right = 0;
+    PoolMode mode = PoolMode::Max;
+};
+
+enum class UpsampleMode {
+    Nearest,
+};
+
+struct UpsampleJob {
+    const Buffer* input = nullptr;
+    const Buffer* output = nullptr;
+    uint32_t h = 0;
+    uint32_t w = 0;
+    uint32_t c = 0;
+    uint32_t scale_h = 2;
+    uint32_t scale_w = 2;
+    UpsampleMode mode = UpsampleMode::Nearest;
+};
+
+struct ConcatJob {
+    std::vector<const Buffer*> inputs;
+    std::vector<uint32_t> input_channels;
+    const Buffer* output = nullptr;
+    uint32_t output_channels = 0;
+    uint32_t h = 0;
+    uint32_t w = 0;
+    FeatureLayout input_layout = FeatureLayout::Compact;
+};
+
+struct SplitJob {
+    const Buffer* input = nullptr;
+    uint32_t input_channels = 0;
+    std::vector<const Buffer*> outputs;
+    std::vector<uint32_t> output_channels;
+    uint32_t h = 0;
+    uint32_t w = 0;
+    FeatureLayout input_layout = FeatureLayout::Compact;
+};
+
+enum class ElementwiseOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Max,
+};
+
+struct ElementwiseJob {
+    const Buffer* input_a = nullptr;
+    const Buffer* input_b = nullptr;
+    const Buffer* output = nullptr;
+    uint32_t h = 0;
+    uint32_t w = 0;
+    uint32_t c = 0;
+    ElementwiseOp op = ElementwiseOp::Add;
+    // When true, input_b is a per-channel Feature tensor [C,1,1] and is
+    // broadcast over the H*W pixels of input_a.
+    bool broadcast_b = false;
+};
+
+struct SoftmaxJob {
+    const Buffer* input = nullptr;
+    const Buffer* output = nullptr;
+    uint32_t c = 0;
+    uint32_t h = 0;
+    // Positive input scale folded into the Exp stage: computes
+    // softmax(scale * input) along H without materialising a scaled tensor.
+    float scale = 1.0f;
+};
+
+enum class ActivationOp {
+    Sigmoid,
+    Exp,
+};
+
+struct ActivationJob {
+    const Buffer* input = nullptr;
+    const Buffer* output = nullptr;
+    uint32_t h = 0;
+    uint32_t w = 0;
+    uint32_t c = 0;
+    ActivationOp op = ActivationOp::Sigmoid;
+};
+
+struct MachineProfile {
+    Soc soc = Soc::Unknown;
+    const char* name = "unknown";
+    uint32_t cores = 0;
+    uint32_t cbuf_banks = 0;
+    uint32_t cbuf_bank_bytes = 0;
+    uint32_t default_core_mask = 1;
+    // Driver BO allocation properties used by the RKNPU runtime on this SoC.
+    // RK3566 vendor captures use 0x403 with core_mask=1; buffers allocated
+    // without these flags reject the cache-sync ioctl used below.
+    uint32_t mem_alloc_flags = 0x403;
+    uint32_t mem_core_mask = 1;
+};
+
+// Command-chain parameters that vary by NPU generation. Register/operator
+// fields live in the per-SoC encoders; this only describes how tasks are
+// linked and how the PC block counts the fetched words.
+struct PcChainSpec {
+    uint64_t target_nop = 0x0001;
+    uint64_t target_version = 0x0041;
+    uint64_t target_pc = 0x0081;
+    uint64_t target_pc_reg = 0x0101;
+    uint32_t reg_operation_enable = 0x0008;
+    uint32_t reg_pc_base_address = 0x0010;
+    uint32_t reg_pc_register_amounts = 0x0014;
+    uint32_t amount_scale = 1;
+    uint32_t chunk_alignment = 128;
+};
+
+// A backend implements hardware-specific lowering. Generic Program/Device
+// code and the public API stay independent of a particular SoC.
+class Architecture {
+public:
+    virtual ~Architecture() = default;
+
+    virtual const MachineProfile& profile() const noexcept = 0;
+    virtual const PcChainSpec& pc_chain() const noexcept = 0;
+
+    virtual void encode_conv2d(Program& program, const Conv2dJob& job) = 0;
+    virtual void encode_matmul(Program& program, const MatMulJob& job) = 0;
+    virtual void encode_pool2d(Program& program, const Pool2dJob& job) = 0;
+    virtual void encode_upsample(Program& program, const UpsampleJob& job) = 0;
+    virtual void encode_concat(Program& program, const ConcatJob& job) = 0;
+    virtual void encode_split(Program& program, const SplitJob& job) = 0;
+    virtual void encode_elementwise(Program& program, const ElementwiseJob& job) = 0;
+    virtual void encode_activation(Program& program, const ActivationJob& job) = 0;
+    virtual void encode_softmax(Program& program, const SoftmaxJob& job) = 0;
+    virtual void encode_matmul_b_pack(Program& program,
+                                      const MatMulBPackJob& job) = 0;
+    virtual void encode_layout_transform(Program& program,
+                                         const LayoutTransformJob& job) = 0;
+    virtual void encode_feature_transpose(Program& program,
+                                          const FeatureTransposeJob& job) = 0;
+
+    // Host-side layout codecs. The public Device helpers dispatch here so
+    // SoC-specific plane atoms and weight permutations stay in the backend.
+    virtual std::vector<std::uint16_t> pack_feature_nchw_fp32(
+        const std::vector<float>& src, uint32_t c, uint32_t h, uint32_t w,
+        FeatureLayout layout) const = 0;
+    virtual std::vector<float> unpack_feature_to_nchw_fp32(
+        const std::vector<std::uint16_t>& src, uint32_t c, uint32_t h,
+        uint32_t w, FeatureLayout layout) const = 0;
+    virtual std::vector<std::uint16_t> pack_conv_weight_fp16(
+        const std::vector<float>& src, uint32_t n, uint32_t c,
+        uint32_t kernel) const = 0;
+    virtual std::vector<std::uint16_t> pack_depthwise_weight_fp16(
+        const std::vector<float>& src, uint32_t c, uint32_t kernel) const = 0;
+    virtual std::vector<std::uint16_t> pack_matmul_weight_fp16(
+        const std::vector<float>& src, uint32_t k, uint32_t n) const = 0;
+    virtual std::vector<std::uint16_t> pack_compact_c3_nchw_fp16(
+        const std::vector<float>& src, uint32_t h, uint32_t w) const = 0;
+    virtual std::vector<std::uint16_t> pack_conv_weight_c3_fp16(
+        const std::vector<float>& src, uint32_t n, uint32_t kernel) const = 0;
+
+    // Physical storage bytes of one FP16 feature sample [C][H][W] in the
+    // requested plane layout. Used by Device::create_feature_tensor.
+    virtual std::size_t feature_storage_bytes(
+        uint32_t c, uint32_t h, uint32_t w, FeatureLayout layout) const = 0;
+};
+
+std::unique_ptr<Architecture> make_architecture(Soc soc);
+
+}  // namespace arch
+}  // namespace rknpu

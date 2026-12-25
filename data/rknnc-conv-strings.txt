@@ -1,0 +1,85 @@
+Allocate conv cache tensor failed
+checkConvWeightSparseType
+_clrConvpad
+-clr_dpufc_pad
+  CNA csc     group0: %d
+  CNA csc     group1: %d
+  CNA feature group0: %d
+  CNA feature group1: %d
+  CNA weight  group0: %d
+  CNA weight  group1: %d
+Conv banks num invalid, input_bank_num: %d, weight_bank_num: %d, Output TensorName : %s
+conv bias is missing quant scale, it will be computed from the feature_scale * weight_scale.
+Conv clip_truncate < 0, plz make sure bias_scale > weight_scale * input_scale, Output TensorName : %s
+Conv failed to tile argb mode layer!, Output TensorName : %s
+Conv: Invalid pad_bottom of %d. Must be an integer in [0, 15]
+Conv: Invalid pad_left of %d. Must be an integer in [0, 15]
+Conv: Invalid pad_right of %d. Must be an integer in [0, 15]
+Conv: Invalid pad_top of %d. Must be an integer in [0, 15]
+Conv: Invalid stride height of %d. Must be an integer in [1, 7]
+Conv: Invalid stride width of %d. Must be an integer in [1, 7]
+Conv min_weight_banks > 3, OutputName : %s
+Conv min_weight_banks > 3, Output TensorName : %s
+Conv MultiCore grade2 failed in getNewLineIndex, will fallback to SingleCore Mode
+Conv: quantize parameter error, clip_truncate must >=0, plz make sure bias_scale > weight_scale * input_scale
+Conv tilew buffer overflow!!!, Output TensorName : %s
+ConvTranspose banks num invalid, input_bank_num: %d, weight_bank_num: %d, Output TensorName : %s
+ConvTranspose clip_truncate < 0, plz make sure bias_scale > weight_scale * input_scale, Output TensorName : %s
+ConvTranspose failed to tile argb mode layer!, Output TensorName : %s
+ConvTranspose min_weight_banks > 3, OutputName : %s
+ConvTranspose tilew buffer overflow!, Output TensorName : %s
+ConvTranspose with Output TensorName %s Unsupport true_pad < 0 while argb mode
+_conv_weight
+Conv with Output TensoeName %s MC K Tile Failed, min kernel step %d, but get %d
+Conv with output tensor name : %s failed to distrubute for DualCore Mode, fallback to SingleCore Mode for this Conv
+_d2s_deconv_weight
+Deconv: Invalid stride of %d. Must be 1, 2, 4 or 8, fallback to CPU.
+DepthToSpace deconv: emitConvTranspose emitted nothing
+DepthToSpace: deconv subgraph emit failed, fallback CPU
+_DpuFCInsertVoidConv
+  DPU         group0: %d
+  DPU         group1: %d
+emit dataconvert failed
+emitDataConvert failed
+emit Dpufc error!
+emitHybridConv failed
+exConvStreaming feature bank num %d is smaller than minimum %d
+exConvStreaming tile height %d is smaller than minimum required input height %d
+exConvTransposePad
+Failed to build valid exConvStreaming height tile, input_split_height=%d, output_split_height=%d
+Failed to find a legal channel tile partition: channels=%d, CNA limit=%d
+failed to update cna cvt bypass!
+fenceConv_weight
+get_total_npu_memory_of_Matmul
+init Job Regcmd and Task Tensors failed
+Invalid exConvStreaming cache update height %d between tile %d and tile %d
+Invalid exConvStreaming MoveCache update height %d between tile %d and tile %d
+min_weight_banks > 3 && m_Target == RKNNTarget::RKNPU_F2, do conv with ChannelTile
+min_weight_banks > 7 && m_Target == RKNNTarget::RKNPU_F3, do conv with ChannelTile
+min_weight_banks > 7 && m_Target == RKNNTarget::RKNPU_W1, do conv with ChannelTile
+min_weight_banks > 8 && m_Target == RKNNTarget::RKNPU_W2, do conv with ChannelTile
+N4onnc10CustomPassIN4rknn21RKNNConvStrideFixPassENS_10ModulePassEvEE
+N4onnc10CustomPassIN4rknn23RKNNAddConvWeightSparseENS_10ModulePassEvEE
+N4onnc18exConvTransposePadE
+N4onnc23exConvTransposePadLowerE
+N4rknn21RKNNConvStrideFixPassE
+N4rknn23RKNNAddConvWeightSparseE
+regcmd buffer size: %zu, task buffer size: %zu
+RKNN_CONV_WEIGHT_SPARSE
+RubikConvWeight
+RubikConvWeight_FromCMD
+subgraph%d regcmdbuffer size: %zu, taskbuffer size: %zu
+Total allocated SRAM memory for 
+Total Internal Memory Read/Write Per Frame Size(KB): 
+Total Internal Memory RW Amount(MB): 
+Total Internal Memory Size: 
+ Total Memory: 
+Total Memory Read/Write Per Frame Size(KB): 
+Total Memory RW Amount(MB): 
+Total memory usages = 
+Total potential memory saving: %lu bytes (%.2f MB)
+total regcmd buffer size: %zu, task buffer size: %zu
+Total Weight Memory Read/Write Per Frame Size(KB): 
+Total Weight Memory RW Amount(MB): 
+Total Weight Memory Size: 
+unsupport DpuFc
