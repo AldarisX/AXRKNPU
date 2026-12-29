@@ -17,13 +17,16 @@ struct BufferAccess {
         return buffer.state_ ? buffer.state_->handle : 0;
     }
     static uint64_t dma_address(const Buffer& buffer) {
-        return buffer.state_ ? buffer.state_->dma_addr : 0;
+        return buffer.state_ ? buffer.state_->dma_addr + buffer.offset_bytes_ : 0;
     }
     static uint64_t object_address(const Buffer& buffer) {
         return buffer.state_ ? buffer.state_->obj_addr : 0;
     }
     static void* host_pointer(const Buffer& buffer) {
-        return buffer.state_ ? buffer.state_->mapping : nullptr;
+        return buffer.state_
+                   ? static_cast<void*>(static_cast<std::byte*>(buffer.state_->mapping) +
+                                        buffer.offset_bytes_)
+                   : nullptr;
     }
     static uint64_t sync_size(const Buffer& buffer) {
         return buffer.state_ ? buffer.state_->user_size : 0;

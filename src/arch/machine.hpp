@@ -28,6 +28,7 @@ struct Conv2dJob {
     const Buffer* weight = nullptr;
     const Buffer* output = nullptr;
     const Buffer* bias = nullptr;  // one FP32 value per output channel, or null
+    const Buffer* residual = nullptr;  // optional same-shape FP16 Feature addend
     uint32_t h = 0;
     uint32_t w = 0;
     uint32_t cin = 0;
@@ -40,6 +41,8 @@ struct Conv2dJob {
     uint32_t pad_right = 0;
     bool depthwise = false;
     Activation activation = Activation::None;
+    bool silu_scaled = false;  // weights/bias pre-scaled by 1/F; SiLU output scaled by 1/restore
+    bool silu_scaled_keep = false;  // leave the scaled FP16 intermediate in the output
     FeatureLayout input_layout = FeatureLayout::Compact;
     // First-layer compact C=3 path: input is NHWC FP16 with rows stored as
     // ceil(3W/4) groups of four elements; weight is [N/8][tap][8][4] FP16
@@ -54,6 +57,12 @@ struct MatMulJob {
     uint32_t m = 0;
     uint32_t k = 0;
     uint32_t n = 0;
+    // Byte offset of the A matrix inside its input buffer (0 for feature
+    // tensors, a 32-byte block offset for the feature-transpose path).
+    std::uint64_t a_offset = 0;
+    // CBUF data banks assigned to A (1..7). More banks allow a larger A tile
+    // per CNA task; 0 keeps the historical 1-bank (32 KiB) configuration.
+    std::uint32_t data_banks = 0;
     // false: A is normal row-major [M,K] FP16; true: A is native
     // [K/4][M][4] FP16 (equivalent to feature [C=K,H=M,W=1]).
     bool a_native = false;
@@ -188,6 +197,7 @@ struct SoftmaxJob {
 enum class ActivationOp {
     Sigmoid,
     Exp,
+    Exp2,
 };
 
 struct ActivationJob {

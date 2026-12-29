@@ -146,6 +146,36 @@ set_tests_properties(program_api PROPERTIES
     TIMEOUT 30
 )
 
+add_executable(test_silu_scaled test_silu_scaled.cpp)
+target_link_libraries(test_silu_scaled PRIVATE rknpu)
+target_include_directories(test_silu_scaled PRIVATE ../src)
+add_test(NAME silu_scaled COMMAND test_silu_scaled)
+set_tests_properties(silu_scaled PROPERTIES
+    SKIP_RETURN_CODE 77
+    LABELS "hardware"
+    TIMEOUT 30
+)
+
+add_executable(test_conv_add test_conv_add.cpp)
+target_link_libraries(test_conv_add PRIVATE rknpu)
+target_include_directories(test_conv_add PRIVATE ../src)
+add_test(NAME conv_add COMMAND test_conv_add)
+set_tests_properties(conv_add PROPERTIES
+    SKIP_RETURN_CODE 77
+    LABELS "hardware"
+    TIMEOUT 30
+)
+
+add_executable(test_feature_view test_feature_view.cpp)
+target_link_libraries(test_feature_view PRIVATE rknpu)
+target_include_directories(test_feature_view PRIVATE ../src)
+add_test(NAME feature_view COMMAND test_feature_view)
+set_tests_properties(feature_view PROPERTIES
+    SKIP_RETURN_CODE 77
+    LABELS "hardware"
+    TIMEOUT 20
+)
+
 add_executable(test_exp_lut test_exp_lut.cpp)
 target_link_libraries(test_exp_lut PRIVATE rknpu)
 target_include_directories(test_exp_lut PRIVATE ../src)

@@ -41,25 +41,6 @@ std::size_t task_word_size(const RawTask& task) {
     return task.body.size() + kPcTailWords;
 }
 
-void sync_buffer(const std::shared_ptr<detail::DeviceState>& device,
-                 const Buffer& buffer, std::uint32_t flags, const char* what) {
-    if (!device || device->fd < 0 || !buffer.valid() ||
-        detail::BufferAccess::sync_size(buffer) == 0) {
-        return;
-    }
-    detail::RknpuMemSync sync{};
-    sync.flags = flags;
-    sync.obj_addr = detail::BufferAccess::object_address(buffer);
-    sync.offset = 0;
-    sync.size = detail::BufferAccess::sync_size(buffer);
-    errno = 0;
-    if (::ioctl(device->fd, detail::kIoctlMemSync, &sync) != 0) {
-        throw Error(ErrorCode::DeviceIo,
-                    std::string("RKNPU cache sync failed while syncing ") + what +
-                        ": " + std::strerror(errno));
-    }
-}
-
 }  // namespace
 
 Program::Program(Device device) {
@@ -85,6 +66,7 @@ void Program::clear() {
     if (state_) {
         state_->tasks.clear();
         state_->retained.clear();
+        state_->generation++;
     }
 }
 
@@ -122,12 +104,28 @@ void Program::submit() {
         throw Error(ErrorCode::Unsupported, "program command stream is too large");
     }
 
-    Buffer commands = detail::DeviceAccess::allocate(device, command_bytes, 0);
     const std::size_t task_bytes =
         state_->tasks.size() * sizeof(detail::RknpuTask);
-    Buffer task_descriptors =
-        detail::DeviceAccess::allocate(device, task_bytes,
-                                       detail::kMemKernelMapping);
+    Buffer commands;
+    Buffer task_descriptors;
+    const bool reuse_commands =
+        state_->cached_commands.valid() && state_->cached_descriptors.valid() &&
+        state_->cached_generation == state_->generation &&
+        state_->cached_command_bytes == command_bytes &&
+        state_->cached_task_count == state_->tasks.size();
+    if (reuse_commands) {
+        commands = state_->cached_commands;
+        task_descriptors = state_->cached_descriptors;
+    } else {
+        commands = detail::DeviceAccess::allocate(device, command_bytes, 0);
+        task_descriptors = detail::DeviceAccess::allocate(device, task_bytes,
+                                                          detail::kMemKernelMapping);
+        state_->cached_commands = commands;
+        state_->cached_descriptors = task_descriptors;
+        state_->cached_generation = state_->generation;
+        state_->cached_command_bytes = command_bytes;
+        state_->cached_task_count = state_->tasks.size();
+    }
 
     const std::uint64_t command_dma = detail::BufferAccess::dma_address(commands);
     const std::uint64_t task_dma = detail::BufferAccess::dma_address(task_descriptors);
@@ -137,39 +135,45 @@ void Program::submit() {
                     "submission buffers do not fit the 32-bit command window");
     }
 
-    std::vector<std::uint64_t> command_words(command_bytes / sizeof(std::uint64_t), 0);
+    // On a cache hit the command stream is already on the device; only rebuild
+    // the task descriptors (the driver may update their status fields).
+    std::vector<std::uint64_t> command_words;
+    if (!reuse_commands)
+        command_words.assign(command_bytes / sizeof(std::uint64_t), 0);
     std::vector<detail::RknpuTask> descriptors(state_->tasks.size());
     for (std::size_t i = 0; i < state_->tasks.size(); ++i) {
         const RawTask& task = state_->tasks[i];
-        const std::size_t word_offset = chunk_offsets[i] / sizeof(std::uint64_t);
-        std::memcpy(command_words.data() + word_offset, task.body.data(),
-                    task.body.size() * sizeof(std::uint64_t));
+        if (!reuse_commands) {
+            const std::size_t word_offset = chunk_offsets[i] / sizeof(std::uint64_t);
+            std::memcpy(command_words.data() + word_offset, task.body.data(),
+                        task.body.size() * sizeof(std::uint64_t));
 
-        std::uint64_t* tail =
-            command_words.data() + word_offset + task.body.size();
-        if (i + 1 < state_->tasks.size()) {
-            const std::uint64_t next_address =
-                command_dma + chunk_offsets[i + 1];
-            const std::uint64_t next_body_words = state_->tasks[i + 1].body.size();
-            const std::uint64_t next_amount =
-                (next_body_words + kPcTailWords + pc.amount_scale - 1) /
-                    pc.amount_scale -
-                1;
-            tail[0] = detail::encode_register(
-                pc.target_pc_reg, pc.reg_pc_base_address,
-                static_cast<std::uint32_t>(next_address & 0xfffffff0ull));
-            tail[1] = detail::encode_register(
-                pc.target_pc_reg, pc.reg_pc_register_amounts,
-                static_cast<std::uint32_t>(next_amount));
-        } else {
-            tail[0] = detail::encode_register(pc.target_nop, 0, 0);
-            tail[1] = detail::encode_register(
-                pc.target_pc_reg, pc.reg_pc_register_amounts, 0);
+            std::uint64_t* tail =
+                command_words.data() + word_offset + task.body.size();
+            if (i + 1 < state_->tasks.size()) {
+                const std::uint64_t next_address =
+                    command_dma + chunk_offsets[i + 1];
+                const std::uint64_t next_body_words = state_->tasks[i + 1].body.size();
+                const std::uint64_t next_amount =
+                    (next_body_words + kPcTailWords + pc.amount_scale - 1) /
+                        pc.amount_scale -
+                    1;
+                tail[0] = detail::encode_register(
+                    pc.target_pc_reg, pc.reg_pc_base_address,
+                    static_cast<std::uint32_t>(next_address & 0xfffffff0ull));
+                tail[1] = detail::encode_register(
+                    pc.target_pc_reg, pc.reg_pc_register_amounts,
+                    static_cast<std::uint32_t>(next_amount));
+            } else {
+                tail[0] = detail::encode_register(pc.target_nop, 0, 0);
+                tail[1] = detail::encode_register(
+                    pc.target_pc_reg, pc.reg_pc_register_amounts, 0);
+            }
+            tail[2] = detail::encode_register(pc.target_version, 0, 0);
+            tail[3] = detail::encode_register(pc.target_pc,
+                                              pc.reg_operation_enable,
+                                              task.op_enable);
         }
-        tail[2] = detail::encode_register(pc.target_version, 0, 0);
-        tail[3] = detail::encode_register(pc.target_pc,
-                                          pc.reg_operation_enable,
-                                          task.op_enable);
 
         detail::RknpuTask& descriptor = descriptors[i];
         descriptor.flags = task.flags;
@@ -183,18 +187,17 @@ void Program::submit() {
         descriptor.regcmd_addr = command_dma + chunk_offsets[i];
     }
 
-    commands.write(command_words.data(),
-                   command_words.size() * sizeof(std::uint64_t));
+    if (!reuse_commands) {
+        commands.write(command_words.data(),
+                       command_words.size() * sizeof(std::uint64_t));
+    }
     task_descriptors.write(descriptors.data(),
                            descriptors.size() * sizeof(detail::RknpuTask));
 
-    // Flush CPU-written command streams, task descriptors and operator
-    // buffers to the device view of memory before submitting.
-    sync_buffer(device, commands, detail::kMemSyncToDevice, "command stream");
-    sync_buffer(device, task_descriptors, detail::kMemSyncToDevice, "task descriptors");
-    for (const Buffer& buffer : state_->retained) {
-        sync_buffer(device, buffer, detail::kMemSyncToDevice, "operator buffer");
-    }
+    // Command streams and task descriptors were just written through
+    // Buffer::write(), which cleans their cache lines for the device. Retained
+    // operator buffers are likewise synced by their Buffer::write/read calls,
+    // so there is no per-submit sweep over all weights and activations.
 
     detail::RknpuSubmit submit{};
     submit.flags = state_->job_flags;
@@ -218,12 +221,6 @@ void Program::submit() {
         const ErrorCode code =
             (error == ETIMEDOUT) ? ErrorCode::Timeout : ErrorCode::DeviceIo;
         throw Error(code, "RKNPU submit failed: " + std::string(std::strerror(error)));
-    }
-
-    // Invalidate host cache lines for all operator buffers so reads after
-    // submit observe the NPU's writes.
-    for (const Buffer& buffer : state_->retained) {
-        sync_buffer(device, buffer, detail::kMemSyncFromDevice, "operator output");
     }
 
     // A job whose final task is the RK3566 PPU leaves the core in a state

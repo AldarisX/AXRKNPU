@@ -16,6 +16,18 @@ struct ProgramAccess;
 }  // namespace detail
 
 // Public parameter blocks for the high-level feature operators.
+// When Conv2dAttrs::silu_scaled is set, the caller pre-scales the convolution
+// weights and bias by this factor. The custom SiLU LUT maps F*u back to
+// SiLU(x); the encoder normally restores the output with a broadcast Mul, or
+// with silu_scaled_keep leaves it scaled by 1/kSiluScaledRestore for the
+// consumer to fold into its input weights.
+inline constexpr float kSiluScaledWeightScale = 1.0f / 22.13043f;
+// Exact FP16 power-of-two restore factor (0x1c00). The normal silu_scaled path
+// multiplies its output by this value; with silu_scaled_keep the output stays
+// scaled by 1/kSiluScaledRestore and the consumer multiplies its input weights
+// by kSiluScaledRestore.
+inline constexpr float kSiluScaledRestore = 0.00390625f;
+
 struct Conv2dAttrs {
     uint32_t kernel = 0;
     uint32_t stride = 1;
@@ -25,6 +37,14 @@ struct Conv2dAttrs {
     uint32_t pad_right = 0;
     bool depthwise = false;
     bool silu = false;  // fused SiLU after bias
+    // Weights and bias must already be multiplied by kSiluScaledWeightScale.
+    // Requires silu=true, N%16==0, N/H/W <= 8192, and no residual Add.
+    bool silu_scaled = false;
+    // Keep the scaled FP16 SiLU intermediate in the output instead of
+    // appending the broadcast Mul restore task. Requires silu_scaled=true;
+    // the output is SiLU(x)/kSiluScaledRestore, so the consumer must multiply
+    // its input weights by kSiluScaledRestore.
+    bool silu_scaled_keep = false;
 };
 
 struct MaxPool2dAttrs {
@@ -72,6 +92,15 @@ public:
     void conv2d(const Tensor& input, const Buffer& native_weight,
                 const Buffer& bias, const Tensor& output,
                 const Conv2dAttrs& attrs);
+    // Fused dense conv + bias + optional SiLU + residual Add. The residual
+    // must be an aligned FP16 Feature with the same shape as output. SiLU
+    // convolutions add the residual in the final FP32->FP16 converter task and
+    // require H*W to be a multiple of 4; no-SiLU convolutions add it in the
+    // convolution band task. Requires C=8/C%16==0, N%8==0 and a bias; depthwise
+    // and low-channel padded-output paths are not supported.
+    void conv2d_add(const Tensor& input, const Buffer& native_weight,
+                    const Buffer& bias, const Tensor& residual,
+                    const Tensor& output, const Conv2dAttrs& attrs);
     void max_pool2d(const Tensor& input, const Tensor& output,
                     const MaxPool2dAttrs& attrs);
     void upsample2x(const Tensor& input, const Tensor& output);

@@ -250,16 +250,6 @@ std::shared_ptr<BufferState> allocate_buffer(const std::shared_ptr<DeviceState>&
     return state;
 }
 
-void check_buffer_range(const std::shared_ptr<BufferState>& state, std::size_t offset,
-                        std::size_t bytes) {
-    if (!state) {
-        throw Error(ErrorCode::InvalidState, "buffer is not valid");
-    }
-    if (offset > state->size || bytes > state->size - offset) {
-        throw Error(ErrorCode::InvalidArgument, "buffer access is out of range");
-    }
-}
-
 }  // namespace
 
 const char* to_string(ErrorCode code) noexcept {
@@ -335,7 +325,11 @@ void BufferState::destroy() noexcept {
 }  // namespace detail
 
 Buffer::Buffer(std::shared_ptr<detail::BufferState> state)
-    : state_(std::move(state)) {}
+    : state_(std::move(state)), size_(state_ ? state_->size : 0) {}
+
+Buffer::Buffer(std::shared_ptr<detail::BufferState> state, std::size_t offset_bytes,
+               std::size_t size_bytes)
+    : state_(std::move(state)), offset_bytes_(offset_bytes), size_(size_bytes) {}
 
 Buffer::~Buffer() = default;
 
@@ -344,23 +338,62 @@ bool Buffer::valid() const noexcept {
 }
 
 std::size_t Buffer::size_bytes() const noexcept {
-    return state_ ? static_cast<std::size_t>(state_->size) : 0;
+    return state_ ? size_ : 0;
 }
+
+namespace {
+
+// Cache maintenance belongs to the host access itself: a CPU write cleans the
+// touched cache lines for the device, and a CPU read invalidates them first.
+// Doing this here instead of syncing every retained buffer in Program::submit
+// avoids re-cleaning/re-invalidating megabytes of weights and activations on
+// every inference.
+void sync_buffer_for_host(const std::shared_ptr<BufferState>& state,
+                          std::uint32_t flags, const char* what) {
+    if (!state || !state->device || state->device->fd < 0 || state->user_size == 0) {
+        return;
+    }
+    detail::RknpuMemSync sync{};
+    sync.flags = flags;
+    sync.obj_addr = state->obj_addr;
+    sync.offset = 0;
+    sync.size = state->user_size;
+    errno = 0;
+    if (::ioctl(state->device->fd, detail::kIoctlMemSync, &sync) != 0) {
+        throw_ioctl(std::string("RKNPU cache sync failed while syncing ") + what, errno);
+    }
+}
+
+}  // namespace
 
 void Buffer::write(const void* src, std::size_t bytes, std::size_t offset) const {
     if (src == nullptr && bytes != 0) {
         throw Error(ErrorCode::InvalidArgument, "buffer write source is null");
     }
-    check_buffer_range(state_, offset, bytes);
-    std::memcpy(static_cast<std::byte*>(state_->mapping) + offset, src, bytes);
+    if (!state_) {
+        throw Error(ErrorCode::InvalidState, "buffer is not valid");
+    }
+    if (offset > size_ || bytes > size_ - offset) {
+        throw Error(ErrorCode::InvalidArgument, "buffer access is out of range");
+    }
+    std::memcpy(static_cast<std::byte*>(state_->mapping) + offset_bytes_ + offset,
+                src, bytes);
+    sync_buffer_for_host(state_, detail::kMemSyncToDevice, "buffer write");
 }
 
 void Buffer::read(void* dst, std::size_t bytes, std::size_t offset) const {
     if (dst == nullptr && bytes != 0) {
         throw Error(ErrorCode::InvalidArgument, "buffer read destination is null");
     }
-    check_buffer_range(state_, offset, bytes);
-    std::memcpy(dst, static_cast<const std::byte*>(state_->mapping) + offset, bytes);
+    if (!state_) {
+        throw Error(ErrorCode::InvalidState, "buffer is not valid");
+    }
+    if (offset > size_ || bytes > size_ - offset) {
+        throw Error(ErrorCode::InvalidArgument, "buffer access is out of range");
+    }
+    sync_buffer_for_host(state_, detail::kMemSyncFromDevice, "buffer read");
+    std::memcpy(dst, static_cast<const std::byte*>(state_->mapping) + offset_bytes_ + offset,
+                bytes);
 }
 
 Tensor::Tensor(std::shared_ptr<detail::TensorState> state)
@@ -705,6 +738,46 @@ Tensor Device::create_feature_tensor(const Shape& shape) {
     auto tensor_state = std::make_shared<detail::TensorState>();
     tensor_state->info = TensorInfo{shape, DType::Float16};
     tensor_state->buffer = buffer;
+    tensor_state->offset_bytes = 0;
+    tensor_state->byte_size = physical_bytes;
+    tensor_state->kind = TensorKind::Feature;
+    return Tensor(std::move(tensor_state));
+}
+
+Tensor Device::create_feature_view(const Buffer& buffer, const Shape& shape,
+                                   std::size_t offset_bytes) const {
+    arch::Architecture& architecture = architecture_of_device(state_);
+    if (!buffer.valid()) {
+        throw Error(ErrorCode::InvalidArgument, "feature view buffer is not valid");
+    }
+    const auto& dims = shape.dims();
+    if (dims.size() != 3) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "feature tensor shape must be [C][H][W]");
+    }
+    for (int64_t d : dims) {
+        if (d <= 0 || static_cast<uint64_t>(d) >
+                          std::numeric_limits<uint32_t>::max()) {
+            throw Error(ErrorCode::Unsupported,
+                        "feature dimension is out of range");
+        }
+    }
+    const auto c = static_cast<uint32_t>(dims[0]);
+    const auto h = static_cast<uint32_t>(dims[1]);
+    const auto w = static_cast<uint32_t>(dims[2]);
+    const std::size_t physical_bytes =
+        architecture.feature_storage_bytes(c, h, w, FeatureLayout::Aligned);
+    const std::size_t base = buffer.offset_bytes_;
+    if (offset_bytes > buffer.size_bytes() ||
+        (base + offset_bytes) % 16u != 0 ||
+        physical_bytes > buffer.size_bytes() - offset_bytes) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "feature view does not fit the buffer or is not 16-byte aligned");
+    }
+    Buffer view(buffer.state_, base + offset_bytes, physical_bytes);
+    auto tensor_state = std::make_shared<detail::TensorState>();
+    tensor_state->info = TensorInfo{shape, DType::Float16};
+    tensor_state->buffer = view;
     tensor_state->offset_bytes = 0;
     tensor_state->byte_size = physical_bytes;
     tensor_state->kind = TensorKind::Feature;

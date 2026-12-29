@@ -42,7 +42,8 @@ void encode_1x1_impl(Program& program, const Buffer& input,
                      uint32_t dpu_dst_stride, uint32_t dpu_surface_add,
                      uint32_t dpu_notch, bool a_native,
                      uint32_t a_storage_stride, std::uint64_t a_offset_bytes,
-                     std::uint64_t a_check_bytes) {
+                     std::uint64_t a_check_bytes, std::uint32_t data_banks,
+                     std::uint32_t weight_banks) {
     const std::uint64_t b_bytes = required_bytes(static_cast<std::uint64_t>(c) * n, 2);
     // MatMul always writes FP16 Feature [C=N,H=out_w*out_h,W=1].
     const std::uint64_t c_bytes = required_bytes(
@@ -82,7 +83,8 @@ void encode_1x1_impl(Program& program, const Buffer& input,
     reg(body, kTargetCna, 0x1004, 0x0000000e);
     reg(body, kTargetCmac, 0x2004, 0x0000000e);
     reg(body, kTargetCore, 0x3004, 0x0000000e);
-    reg(body, kTargetCna, 0x1040, 0x00000071);
+    reg(body, kTargetCna, 0x1040,
+        (weight_banks << 4) | data_banks);
     reg(body, kTargetDpu, 0x4004, 0x0000000e);
 
     // FP16 input and FP16 processing on CNA.
@@ -100,7 +102,8 @@ void encode_1x1_impl(Program& program, const Buffer& input,
     reg(body, kTargetCna, 0x1030, c * n * 2u);
     reg(body, kTargetCna, 0x1034, c * 2u);
     reg(body, kTargetCna, 0x1038, (1u << 24) | (1u << 16) | n);
-    reg(body, kTargetCna, 0x1040, 0x00000071);
+    reg(body, kTargetCna, 0x1040,
+        (weight_banks << 4) | data_banks);
     reg(body, kTargetCna, 0x1044, (data_w << 16) | (data_w * c / 16u));
     reg(body, kTargetCna, 0x104c, 0x0000000a);
     reg(body, kTargetCna, 0x1050, 0x00010000);
@@ -179,12 +182,12 @@ void encode_1x1_impl(Program& program, const Buffer& input,
 }
 
 void append_row_copy(Program& program, const Buffer& src, const Buffer& dst,
-                     std::uint32_t rows, std::uint32_t channels,
+                     std::uint32_t rows, std::uint32_t cols, std::uint32_t channels,
                      std::uint32_t src_plane_bytes,
                      std::uint32_t dst_plane_bytes,
                      std::uint64_t dst_offset_bytes) {
-    if (rows == 0 || channels == 0 || channels % 4u != 0 ||
-        src_plane_bytes < rows * 8u || dst_plane_bytes == 0) {
+    if (rows == 0 || cols == 0 || channels == 0 || channels % 4u != 0 ||
+        src_plane_bytes < rows * cols * 8u || dst_plane_bytes == 0) {
         throw Error(ErrorCode::InvalidArgument, "MatMul row copy geometry is invalid");
     }
     const std::uint64_t src_addr = BufferAccess::dma_address(src);
@@ -199,7 +202,7 @@ void append_row_copy(Program& program, const Buffer& src, const Buffer& dst,
     }
     const std::uint32_t dst_addr =
         static_cast<std::uint32_t>(dst_base + dst_offset_bytes);
-    const std::uint32_t input_notch = src_plane_bytes - rows * 8u;
+    const std::uint32_t input_notch = src_plane_bytes - rows * cols * 8u;
     RawTask task;
     task.op_idx = 1;
     task.enable_mask = 0x18;
@@ -217,7 +220,7 @@ void append_row_copy(Program& program, const Buffer& src, const Buffer& dst,
     z(kTargetDpu, 0x4014);
     reg(body, kTargetDpu, 0x4020, dst_addr);
     reg(body, kTargetDpu, 0x4024, dst_plane_bytes);
-    reg(body, kTargetDpu, 0x4030, 0);
+    reg(body, kTargetDpu, 0x4030, cols - 1u);
     reg(body, kTargetDpu, 0x4034, rows - 1u);
     z(kTargetDpu, 0x4038);
     reg(body, kTargetDpu, 0x403c, ((channels - 1u) << 16) | (channels - 1u));
@@ -246,7 +249,7 @@ void append_row_copy(Program& program, const Buffer& src, const Buffer& dst,
     for (std::uint32_t offset = 0x4100; offset <= 0x412c; offset += 4) {
         z(kTargetDpu, offset);
     }
-    reg(body, kTargetDpuRdma, 0x500c, 0);
+    reg(body, kTargetDpuRdma, 0x500c, cols - 1u);
     reg(body, kTargetDpuRdma, 0x5010, rows - 1u);
     reg(body, kTargetDpuRdma, 0x5014, channels - 1u);
     reg(body, kTargetDpuRdma, 0x5018, static_cast<std::uint32_t>(src_addr));
@@ -284,9 +287,12 @@ void encode_matmul(Program& program, const MatMulJob& job) {
     // The vendor MatMul API supports large M in one task (captured M=64 and
     // M=400). The FC-shaped output geometry stores M in the 11-bit CNA height
     // field. M=1 uses a different task layout and is not supported here yet.
-    if (m < 2 || m > 2047) {
+    // The chunked path splits M into tiles of at most 32 KiB of A data, so M
+    // is only bounded by the Feature row geometry. 16384 covers the 16x16
+    // block-transpose path (up to the library's 16384-block limit).
+    if (m < 2 || m > 16384) {
         throw Error(ErrorCode::Unsupported,
-                    "FP16 MatMul currently supports 2 <= M <= 2047 (M=1 uses a separate layout)");
+                    "FP16 MatMul currently supports 2 <= M <= 16384 (M=1 uses a separate layout)");
     }
     if (k < 16 || k % 16 != 0 || k > 8192) {
         throw Error(ErrorCode::Unsupported,
@@ -299,6 +305,26 @@ void encode_matmul(Program& program, const MatMulJob& job) {
     // The only supported result layout is the FP16 Feature [C=N,H=M,W=1]
     // ([N/4][align4(M)][4]). A may be a contiguous normal [M,K] FP16 matrix
     // or a native-A [K/4][align4(M)][4] FP16 matrix (feature [C=K,H=M,W=1]).
+    // CBUF split: give A as many of the 8 data banks as the B weight block
+    // does not need, so one CNA task can cover a larger A tile (up to the
+    // 2047-row field limit). The historical 1/7 split limited A to 32 KiB and
+    // split every larger MatMul into many small tasks.
+    std::uint32_t data_banks = job.data_banks;
+    if (data_banks == 0u) {
+        const std::uint64_t b_bytes = static_cast<std::uint64_t>(k) * n * 2u;
+        std::uint32_t wb = static_cast<std::uint32_t>((b_bytes + 32767u) / 32768u) + 1u;
+        wb = std::min<std::uint32_t>(7u, std::max<std::uint32_t>(1u, wb));
+        data_banks = 8u - wb;
+        // A-native feature reads (unlike the normal-A path) were only proven
+        // reliable with up to 2 data banks; larger tiles can silently return
+        // wrong values on the RK3566 CNA. Keep the safe 64 KiB A tile.
+        if (job.a_native && data_banks > 2u) data_banks = 2u;
+    }
+    if (data_banks > 7u || data_banks < 1u) {
+        throw Error(ErrorCode::Unsupported,
+                    "FP16 MatMul data bank count must be between 1 and 7");
+    }
+    const std::uint32_t weight_banks = 8u - data_banks;
     const uint32_t a_storage_stride =
         job.a_native ? (job.a_storage_stride != 0u ? job.a_storage_stride : m)
                      : 0u;
@@ -307,15 +333,21 @@ void encode_matmul(Program& program, const MatMulJob& job) {
                              a_storage_stride * 4u,
                          2)
         : required_bytes(static_cast<std::uint64_t>(m) * k, 2);
-    if (!input.valid() || input.size_bytes() < a_full_bytes) {
+    if (!input.valid() || input.size_bytes() < job.a_offset + a_full_bytes) {
         throw Error(ErrorCode::InvalidArgument,
                     "FP16 MatMul input buffer is smaller than the logical tensor");
     }
     // CNA reads at most 32 KiB of A data for one MatMul task. Larger M is
     // split into tiles; each tile writes a temporary Feature [N][rows] and a
     // DPU row copy places it into the full output Feature.
-    const std::uint32_t max_tile_rows =
-        static_cast<std::uint32_t>(32768u / (k * 2u));
+    uint32_t max_tile_rows =
+        static_cast<std::uint32_t>((static_cast<std::uint64_t>(data_banks) * 32768u) /
+                                   (k * 2u));
+    // The CNA height/width field holds at most 2047 rows (the limit of the
+    // original single-task path), so larger A tiles cannot be encoded even
+    // when the extra data banks have room.
+    max_tile_rows = std::min<std::uint32_t>(max_tile_rows, 2047u);
+    max_tile_rows = std::max<std::uint32_t>(2u, (max_tile_rows / 4u) * 4u);
     if (m <= max_tile_rows) {
         const uint32_t data_w = job.a_native ? m : 1u;
         const uint32_t data_h = job.a_native ? 1u : m;
@@ -324,9 +356,10 @@ void encode_matmul(Program& program, const MatMulJob& job) {
         const uint32_t surface_stride = job.a_native ? a_storage_stride : 1u;
         const uint32_t pixels = align4(m);
         encode_1x1_impl(program, input, native_weight, output, data_w, data_h,
-                        1u, m, k, n, grains, line_stride, surface_stride,
+                        m, 1u, k, n, grains, line_stride, surface_stride,
                         8u * pixels, 16u * pixels, 0u, job.a_native,
-                        a_storage_stride, 0u, a_full_bytes);
+                        a_storage_stride, job.a_offset,
+                        job.a_offset + a_full_bytes, data_banks, weight_banks);
         return;
     }
     if (max_tile_rows < 2u) {
@@ -351,34 +384,83 @@ void encode_matmul(Program& program, const MatMulJob& job) {
     ProgramAccess::retain(program, output);
     ProgramAccess::retain(program, input);
     ProgramAccess::retain(program, native_weight);
-    std::uint32_t m0 = 0;
-    while (m0 < m) {
-        const std::uint32_t remaining = m - m0;
-        std::uint32_t len = std::min(max_tile_rows, remaining);
-        if (remaining - len == 1u) {
-            if (len >= 3u) {
-                len -= 1u;
-            } else {
-                throw Error(ErrorCode::Unsupported,
-                            "FP16 MatMul cannot split M into tiles of at least 2");
-            }
+
+    // Choose a wide output row for the tiles: the DPU writes Feature pixels
+    // ~3-5x faster with W>1 than W=1. We need a divisor of M that still lets
+    // every tile use the full A bank budget (same tile count as the narrow
+    // split), preferring the widest such divisor.
+    const std::uint32_t min_tiles = (m + max_tile_rows - 1u) / max_tile_rows;
+    std::uint32_t out_w = 1u;
+    const std::uint32_t max_w =
+        std::min<std::uint32_t>(2047u, max_tile_rows);
+    for (std::uint32_t w = max_w; w >= 2u; --w) {
+        if (m % w != 0u) continue;
+        const std::uint32_t per = max_tile_rows / w;
+        if (per == 0u) continue;
+        const std::uint32_t units = m / w;
+        if ((units + per - 1u) / per == min_tiles) {
+            out_w = w;
+            break;
         }
-        const uint32_t data_w = job.a_native ? len : 1u;
-        const uint32_t data_h = job.a_native ? 1u : len;
-        const uint32_t grains = std::min<std::uint32_t>(data_h, 18u);
-        const uint32_t line_stride = job.a_native ? a_storage_stride : k / 4u;
-        const uint32_t surface_stride = job.a_native ? a_storage_stride : 1u;
-        const uint32_t pixels = align4(len);
-        const std::uint64_t a_offset = job.a_native
-            ? static_cast<std::uint64_t>(m0) * 8u
-            : static_cast<std::uint64_t>(m0) * k * 2u;
-        encode_1x1_impl(program, input, native_weight, temp, data_w, data_h,
-                        1u, len, k, n, grains, line_stride, surface_stride,
-                        8u * pixels, 16u * pixels, 0u, job.a_native,
-                        a_storage_stride, a_offset, a_full_bytes);
-        append_row_copy(program, temp, output, len, n, align4(len) * 8u,
-                        align4(m) * 8u, static_cast<std::uint64_t>(m0) * 8u);
-        m0 += len;
+    }
+
+    std::uint32_t m0 = 0;
+    if (out_w > 1u) {
+        const std::uint32_t per = max_tile_rows / out_w;
+        const std::uint32_t units = m / out_w;
+        std::uint32_t u0 = 0;
+        while (u0 < units) {
+            const std::uint32_t u = std::min(per, units - u0);
+            const std::uint32_t len = u * out_w;
+            const uint32_t data_w = job.a_native ? len : 1u;
+            const uint32_t data_h = job.a_native ? 1u : len;
+            const uint32_t grains = std::min<std::uint32_t>(data_h, 18u);
+            const uint32_t line_stride = job.a_native ? a_storage_stride : k / 4u;
+            const uint32_t surface_stride = job.a_native ? a_storage_stride : 1u;
+            const uint32_t pixels = align4(len);
+            const std::uint64_t a_offset = job.a_native
+                ? static_cast<std::uint64_t>(m0) * 8u
+                : static_cast<std::uint64_t>(m0) * k * 2u;
+            encode_1x1_impl(program, input, native_weight, temp, data_w, data_h,
+                            out_w, u, k, n, grains, line_stride, surface_stride,
+                            8u * pixels, 16u * pixels, 0u, job.a_native,
+                            a_storage_stride, job.a_offset + a_offset,
+                            job.a_offset + a_full_bytes, data_banks, weight_banks);
+            append_row_copy(program, temp, output, u, out_w, n, align4(len) * 8u,
+                            align4(m) * 8u, static_cast<std::uint64_t>(m0) * 8u);
+            m0 += len;
+            u0 += u;
+        }
+    } else {
+        while (m0 < m) {
+            const std::uint32_t remaining = m - m0;
+            std::uint32_t len = std::min(max_tile_rows, remaining);
+            if (remaining - len == 1u) {
+                if (len >= 3u) {
+                    len -= 1u;
+                } else {
+                    throw Error(ErrorCode::Unsupported,
+                                "FP16 MatMul cannot split M into tiles of at least 2");
+                }
+            }
+            const uint32_t data_w = job.a_native ? len : 1u;
+            const uint32_t data_h = job.a_native ? 1u : len;
+            const uint32_t grains = std::min<std::uint32_t>(data_h, 18u);
+            const uint32_t line_stride = job.a_native ? a_storage_stride : k / 4u;
+            const uint32_t surface_stride = job.a_native ? a_storage_stride : 1u;
+            const uint32_t pixels = align4(len);
+            const std::uint64_t a_offset = job.a_native
+                ? static_cast<std::uint64_t>(m0) * 8u
+                : static_cast<std::uint64_t>(m0) * k * 2u;
+            encode_1x1_impl(program, input, native_weight, temp, data_w, data_h,
+                            1u, len, k, n, grains, line_stride, surface_stride,
+                            8u * pixels, 16u * pixels, 0u, job.a_native,
+                            a_storage_stride, job.a_offset + a_offset,
+                            job.a_offset + a_full_bytes, data_banks, weight_banks);
+            append_row_copy(program, temp, output, len, 1u, n, align4(len) * 8u,
+                            align4(m) * 8u, static_cast<std::uint64_t>(m0) * 8u);
+            m0 += len;
+        }
     }
 }
 

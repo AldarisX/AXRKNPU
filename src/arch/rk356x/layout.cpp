@@ -307,33 +307,6 @@ void encode_layout_transform(Program& program, const LayoutTransformJob& job) {
     }
 }
 
-namespace {
-
-std::uint32_t copy_dma(const Buffer& buffer, const char* what) {
-    if (!buffer.valid()) {
-        throw Error(ErrorCode::InvalidArgument,
-                    std::string("feature transpose ") + what + " buffer is invalid");
-    }
-    const std::uint64_t base = BufferAccess::dma_address(buffer);
-    if (base == 0 || base > std::numeric_limits<std::uint32_t>::max() ||
-        (base & 15u) != 0) {
-        throw Error(ErrorCode::Unsupported,
-                    std::string("feature transpose ") + what +
-                        " is outside the aligned 32-bit window");
-    }
-    return static_cast<std::uint32_t>(base);
-}
-
-void append_raw_block_copy(Program& program, std::uint32_t src_addr,
-                           std::uint32_t dst_addr, std::uint32_t len) {
-    const std::uint32_t row_bytes = 32u;
-    RawTask task = make_layout_task(src_addr, dst_addr, 4u, len, 4u, 0u, 0u, 4u,
-                                    len, 4u, row_bytes * len);
-    ProgramAccess::append(program, std::move(task));
-}
-
-}  // namespace
-
 void encode_feature_transpose(Program& program, const FeatureTransposeJob& job) {
     if (job.input == nullptr || job.output == nullptr) {
         throw Error(ErrorCode::InvalidArgument,
@@ -355,164 +328,243 @@ void encode_feature_transpose(Program& program, const FeatureTransposeJob& job) 
         throw Error(ErrorCode::InvalidArgument,
                     "feature transpose buffers are smaller than the logical tensor");
     }
-    // Fast path for attention-sized transposes: Feature [C][T] -> normal
-    // [T][C] (T DPU tasks, not C*T/16 blocks), pack that as B^T -> native B,
-    // then multiply by a CxC identity to get the transposed Feature [T][C].
-    // MatMul's CNA tiles large M/K automatically; for 400x400 this replaces
-    // ~10000 tiny layout tasks with 400 F2N tasks + 50 pack tasks + one MatMul.
-    if (job.c % 16u == 0u && job.t % 8u == 0u && job.c <= 1024u) {
-        auto state = ProgramAccess::shared_state(program);
-        if (!state || !state->device) {
-            throw Error(ErrorCode::InvalidState,
-                        "feature transpose has no device context");
-        }
-        Buffer normal_in = DeviceAccess::allocate(state->device, bytes, 0);
-        Buffer native_b = DeviceAccess::allocate(state->device, bytes, 0);
-        const std::uint64_t identity_bytes =
-            static_cast<std::uint64_t>(job.c) * job.c * 2u;
-        Buffer identity = DeviceAccess::allocate(state->device, identity_bytes, 0);
-        ProgramAccess::retain(program, normal_in);
-        ProgramAccess::retain(program, native_b);
-        ProgramAccess::retain(program, identity);
-        LayoutTransformJob f2n;
-        f2n.feature = job.input;
-        f2n.normal = &normal_in;
-        f2n.c = job.c;
-        f2n.t = job.t;
-        f2n.direction = LayoutTransformDirection::FeatureToNormal;
-        encode_layout_transform(program, f2n);
-        MatMulBPackJob pack;
-        pack.transposed = &normal_in;
-        pack.native_b = &native_b;
-        pack.k = job.c;
-        pack.n = job.t;
-        encode_matmul_b_pack(program, pack);
-        std::vector<std::uint16_t> diag(static_cast<std::size_t>(job.c) * job.c, 0);
-        for (std::uint32_t i = 0; i < job.c; ++i)
-            diag[static_cast<std::size_t>(i) * job.c + i] = 0x3c00u;  // FP16 1.0
-        identity.write(diag.data(), diag.size() * sizeof(std::uint16_t));
-        MatMulJob mm;
-        mm.input = &identity;
-        mm.weight = &native_b;
-        mm.output = job.output;
-        mm.m = job.c;
-        mm.k = job.c;
-        mm.n = job.t;
-        mm.a_native = false;
-        encode_matmul(program, mm);
-        return;
-    }
+    // Block-transpose path. A Feature [C][T] is [C/4][T/4] blocks of 4x4
+    // values; when T and C are multiples of 4 (already required above) the
+    // whole input is a contiguous [blocks][16] FP16 matrix whose 16 columns
+    // are (t_offset*4 + channel_offset). A 16x16 permutation MatMul transposes
+    // each block and writes a Feature [16][blocks] ([4][blocks][4]); four
+    // scatter copies then place the rows of each block grid into the output
+    // Feature [T][C] ([T/4][C][4]). This replaces the old
+    // feature_to_normal + pack + CxC identity MatMul path, whose identity
+    // product cost O(C*T^2) MAC, with a fixed K=N=16 product.
     const std::uint32_t cb = job.c / 4u;
     const std::uint32_t tb = job.t / 4u;
-    const std::uint32_t blocks = static_cast<std::uint32_t>(blocks64);
-    const std::uint32_t input_addr = copy_dma(*job.input, "input");
-    const std::uint32_t output_addr = copy_dma(*job.output, "output");
-    if (bytes > (std::uint64_t{1} << 32) - input_addr ||
-        bytes > (std::uint64_t{1} << 32) - output_addr) {
+    const std::uint64_t m_rows = static_cast<std::uint64_t>(cb) * tb;
+    if (m_rows < 2u || m_rows > 16384u) {
         throw Error(ErrorCode::Unsupported,
-                    "feature transpose buffers are outside the 32-bit window");
+                    "feature transpose block count is outside the supported range");
     }
     auto state = ProgramAccess::shared_state(program);
     if (!state || !state->device) {
         throw Error(ErrorCode::InvalidState,
                     "feature transpose has no device context");
     }
-    constexpr std::uint32_t kChunkBlocks = 256u;
-    Buffer temp_normal_in =
-        DeviceAccess::allocate(state->device, kChunkBlocks * 32u, 0);
-    Buffer temp_normal_out =
-        DeviceAccess::allocate(state->device, kChunkBlocks * 32u, 0);
-    Buffer temp_feature_in =
-        DeviceAccess::allocate(state->device, kChunkBlocks * 32u, 0);
-    Buffer temp_feature_out =
-        DeviceAccess::allocate(state->device, kChunkBlocks * 32u, 0);
-    Buffer processed = DeviceAccess::allocate(state->device, bytes, 0);
-    Buffer perm_weight = DeviceAccess::allocate(state->device, 16u * 16u * 2u, 0);
-    ProgramAccess::retain(program, temp_normal_in);
-    ProgramAccess::retain(program, temp_normal_out);
-    ProgramAccess::retain(program, temp_feature_in);
-    ProgramAccess::retain(program, temp_feature_out);
-    ProgramAccess::retain(program, processed);
-    ProgramAccess::retain(program, perm_weight);
+    const std::uint64_t input_base = BufferAccess::dma_address(*job.input);
+    const std::uint64_t output_base = BufferAccess::dma_address(*job.output);
+    if (input_base == 0 || output_base == 0 ||
+        input_base > std::numeric_limits<std::uint32_t>::max() ||
+        output_base > std::numeric_limits<std::uint32_t>::max()) {
+        throw Error(ErrorCode::Unsupported,
+                    "feature transpose buffers are outside the 32-bit window");
+    }
+    if (bytes > (std::uint64_t{1} << 32) - input_base ||
+        bytes > (std::uint64_t{1} << 32) - output_base) {
+        throw Error(ErrorCode::Unsupported,
+                    "feature transpose buffers are outside the 32-bit window");
+    }
+
+    const std::uint32_t out_plane_bytes = align4(job.c) * 8u;
+    const std::uint32_t out_base = static_cast<std::uint32_t>(output_base);
     ProgramAccess::retain(program, *job.input);
     ProgramAccess::retain(program, *job.output);
 
-    // Build the 16x16 permutation B that transposes each 4x4 block:
-    // source channel k = h_in*4 + c_in -> target channel j = c_in*4 + h_in.
-    std::vector<float> perm_host(16u * 16u, 0.0f);
-    for (std::uint32_t k = 0; k < 16u; ++k) {
-        const std::uint32_t c_in = k % 4u;
-        const std::uint32_t h_in = k / 4u;
-        const std::uint32_t j = c_in * 4u + h_in;
-        perm_host[k * 16u + j] = 1.0f;
-    }
-    const std::vector<std::uint16_t> perm_packed =
-        pack_matmul_weight_fp16(perm_host, 16u, 16u);
-    perm_weight.write(perm_packed.data(), perm_packed.size() * 2u);
-
-    const std::uint32_t temp_in_addr = copy_dma(temp_normal_in, "temp normal input");
-    const std::uint32_t temp_out_addr = copy_dma(temp_normal_out, "temp normal output");
-    const std::uint32_t processed_addr = copy_dma(processed, "processed");
-
-    // Step 1: transpose each 4x4 block in chunks. Each chunk is treated as a
-    // normal [len][16] matrix, converted to a C=16 feature, permuted by a
-    // 16x16 MatMul, and converted back to normal blocks, then copied into the
-    // processed buffer.
-    std::uint32_t start = 0;
-    while (start < blocks) {
-        const std::uint32_t remaining = blocks - start;
-        std::uint32_t len = std::min(kChunkBlocks, remaining);
-        if (remaining - len == 1u) {
-            len -= 1u;  // MatMul M=1 is unsupported; leave at least 2 blocks.
+    // Grouping path: combine G consecutive 4x4 blocks along the block-column
+    // axis into one super-row of 16*G values (the raw input is already
+    // contiguous in that order). A block-diagonal (16G)x(16G) permutation
+    // MatMul transposes all G blocks at once. G=2 keeps the A tile at 7 banks
+    // (up to 2044 rows) with only 2x the MAC of the K=16 form; G=4 needs 4x
+    // the MAC and fewer A tiles. The scatter still costs T/4 tasks, but the
+    // per-(t_super, g) form lets each task cover the whole channel axis.
+    constexpr std::uint32_t group = 4u;
+    if (tb % group == 0u && group >= 2u) {
+        const std::uint32_t tsuper = tb / group;
+        const std::uint32_t m_super = cb * tsuper;
+        const std::uint32_t width = 16u * group;
+        if (m_super >= 2u && align4(m_super) <= 8191u) {
+            Buffer perm_g = DeviceAccess::allocate(
+                state->device, static_cast<std::size_t>(width) * width * 2u, 0);
+            {
+                std::vector<float> host(static_cast<std::size_t>(width) * width, 0.0f);
+                for (std::uint32_t g = 0; g < group; ++g) {
+                    for (std::uint32_t i = 0; i < 4u; ++i) {
+                        for (std::uint32_t j = 0; j < 4u; ++j) {
+                            const std::uint32_t k = g * 16u + i * 4u + j;
+                            const std::uint32_t n = g * 16u + j * 4u + i;
+                            host[static_cast<std::size_t>(k) * width + n] = 1.0f;
+                        }
+                    }
+                }
+                const std::vector<std::uint16_t> packed =
+                    pack_matmul_weight_fp16(host, width, width);
+                perm_g.write(packed.data(), packed.size() * 2u);
+            }
+            const std::uint64_t temp_bytes =
+                static_cast<std::uint64_t>(width / 4u) * align4(m_super) * 4u * 2u;
+            Buffer temp = DeviceAccess::allocate(state->device,
+                                                 static_cast<std::size_t>(temp_bytes), 0);
+            ProgramAccess::retain(program, perm_g);
+            ProgramAccess::retain(program, temp);
+            MatMulJob matmul;
+            matmul.input = job.input;
+            matmul.weight = &perm_g;
+            matmul.output = &temp;
+            matmul.m = m_super;
+            matmul.k = width;
+            matmul.n = width;
+            matmul.a_native = false;
+            matmul.data_banks = 7u;
+            encode_matmul(program, matmul);
+            const std::uint32_t ptemp = align4(m_super) * 8u;
+            const std::uint32_t temp_base =
+                static_cast<std::uint32_t>(BufferAccess::dma_address(temp));
+            const std::uint32_t line_units = align4(m_super) - 1u;
+            const std::uint32_t line_notch = line_units << 19;
+            const std::int64_t surface_notch =
+                static_cast<std::int64_t>(tsuper) * 8 -
+                (3 * static_cast<std::int64_t>(ptemp) + 8);
+            for (std::uint32_t ts = 0; ts < tsuper; ++ts) {
+                for (std::uint32_t g = 0; g < group; ++g) {
+                    const std::uint64_t src =
+                        static_cast<std::uint64_t>(temp_base) +
+                        static_cast<std::uint64_t>(4u * g) * ptemp +
+                        static_cast<std::uint64_t>(ts) * 8u;
+                    const std::uint64_t dst =
+                        static_cast<std::uint64_t>(out_base) +
+                        static_cast<std::uint64_t>(group * ts + g) * out_plane_bytes;
+                    if (src > std::numeric_limits<std::uint32_t>::max() ||
+                        dst > std::numeric_limits<std::uint32_t>::max()) {
+                        throw Error(ErrorCode::Unsupported,
+                                    "feature transpose grouped scatter address is out of range");
+                    }
+                    RawTask task = make_layout_task(
+                        static_cast<std::uint32_t>(src),
+                        static_cast<std::uint32_t>(dst),
+                        1u, 4u, 4u * cb, line_notch,
+                        static_cast<std::uint32_t>(surface_notch),
+                        4u, cb, 4u, out_plane_bytes);
+                    ProgramAccess::append(program, std::move(task));
+                }
+            }
+            return;
         }
-        const std::uint32_t aligned_len = align4(len);
-        append_raw_block_copy(program, input_addr + start * 32u, temp_in_addr, len);
-        LayoutTransformJob to_feature;
-        to_feature.feature = &temp_feature_in;
-        to_feature.normal = &temp_normal_in;
-        to_feature.c = 16u;
-        to_feature.t = len;
-        to_feature.direction = LayoutTransformDirection::NormalToFeature;
-        encode_layout_transform(program, to_feature);
-
+    }
+    // Ungrouped fallback (T/4 not divisible by the group factor): 16x16
+    // block-transpose permutation, packed into the native B layout.
+    Buffer perm_weight = DeviceAccess::allocate(state->device, 16u * 16u * 2u, 0);
+    {
+        std::vector<float> perm_host(16u * 16u, 0.0f);
+        for (std::uint32_t k = 0; k < 16u; ++k) {
+            const std::uint32_t c_in = k % 4u;
+            const std::uint32_t h_in = k / 4u;
+            perm_host[k * 16u + (c_in * 4u + h_in)] = 1.0f;
+        }
+        const std::vector<std::uint16_t> packed =
+            pack_matmul_weight_fp16(perm_host, 16u, 16u);
+        perm_weight.write(packed.data(), packed.size() * 2u);
+    }
+    ProgramAccess::retain(program, perm_weight);
+    auto make_temp_for_chunk = [&](std::uint32_t c0, std::uint32_t cbn) {
+        const std::uint32_t m_chunk = cbn * tb;
+        const std::uint64_t temp_bytes =
+            static_cast<std::uint64_t>(16u / 4u) * align4(m_chunk) * 4u * 2u;
+        Buffer temp = DeviceAccess::allocate(state->device,
+                                             static_cast<std::size_t>(temp_bytes), 0);
+        ProgramAccess::retain(program, temp);
         MatMulJob matmul;
-        matmul.input = &temp_feature_in;
+        matmul.input = job.input;
         matmul.weight = &perm_weight;
-        matmul.output = &temp_feature_out;
-        matmul.m = len;
+        matmul.output = &temp;
+        matmul.m = m_chunk;
         matmul.k = 16u;
         matmul.n = 16u;
-        matmul.a_native = true;
-        matmul.a_storage_stride = aligned_len;
+        matmul.a_native = false;
+        matmul.data_banks = 7u;
+        matmul.a_offset = static_cast<std::uint64_t>(c0) * tb * 32u;
         encode_matmul(program, matmul);
+        return temp;
+    };
 
-        LayoutTransformJob to_normal;
-        to_normal.feature = &temp_feature_out;
-        to_normal.normal = &temp_normal_out;
-        to_normal.c = 16u;
-        to_normal.t = len;
-        to_normal.direction = LayoutTransformDirection::FeatureToNormal;
-        encode_layout_transform(program, to_normal);
-        append_raw_block_copy(program, temp_out_addr, processed_addr + start * 32u,
-                              len);
-        start += len;
+    // Two equivalent scatter orders exist; pick the one with fewer tasks.
+    //   A: per (channel-plane c_b, output lane j) copy a column of t_b atoms.
+    //      Needs 4 * (C/4) tasks and no line notch.
+    //   B: per output plane t_b copy all channel rows of one block, using the
+    //      input line notch for the temp plane stride and the surface notch
+    //      for the block-row stride. The 13-bit line notch limits one MatMul
+    //      chunk to 8188 blocks, so B splits C into chunks and costs
+    //      t_b * ceil(C / (4 * chunk_rows)) tasks.
+    const std::uint32_t tasks_a = 4u * cb;
+    const std::uint32_t max_blocks = 8188u;  // align4(M) <= 8191 line-notch units
+    const std::uint32_t cb_chunk = std::max(1u, std::min(cb, max_blocks / tb));
+    const std::uint32_t chunks = (cb + cb_chunk - 1u) / cb_chunk;
+    const std::uint32_t tasks_b = tb * chunks;
+    if (tasks_b <= tasks_a) {
+        for (std::uint32_t c0 = 0; c0 < cb; c0 += cb_chunk) {
+            const std::uint32_t cbn = std::min(cb_chunk, cb - c0);
+            Buffer temp = make_temp_for_chunk(c0, cbn);
+            const std::uint32_t m_chunk = cbn * tb;
+            const std::uint32_t align_m = align4(m_chunk);
+            const std::uint32_t temp_plane_bytes = align_m * 8u;
+            const std::uint32_t line_notch = (align_m - 1u) << 19;
+            // Surface stride = (in_h-1)*line_stride + in_w*8 + surface_notch;
+            // target one block row of t_b atoms (tb * 8 bytes).
+            const std::int64_t surface_notch =
+                static_cast<std::int64_t>(tb) * 8 -
+                (3 * static_cast<std::int64_t>(temp_plane_bytes) + 8);
+            const std::uint32_t temp_base =
+                static_cast<std::uint32_t>(BufferAccess::dma_address(temp));
+            const std::uint32_t dst_row = out_base + (c0 * 4u) * 8u;
+            for (std::uint32_t t_b = 0; t_b < tb; ++t_b) {
+                const std::uint64_t src =
+                    static_cast<std::uint64_t>(temp_base) +
+                    static_cast<std::uint64_t>(t_b) * 8u;
+                const std::uint64_t dst =
+                    static_cast<std::uint64_t>(dst_row) +
+                    static_cast<std::uint64_t>(t_b) * out_plane_bytes;
+                if (src > std::numeric_limits<std::uint32_t>::max() ||
+                    dst > std::numeric_limits<std::uint32_t>::max()) {
+                    throw Error(ErrorCode::Unsupported,
+                                "feature transpose scatter address is out of range");
+                }
+                RawTask task = make_layout_task(
+                    static_cast<std::uint32_t>(src),
+                    static_cast<std::uint32_t>(dst),
+                    1u, 4u, 4u * cbn, line_notch,
+                    static_cast<std::uint32_t>(surface_notch),
+                    4u, cbn, 4u, out_plane_bytes);
+                ProgramAccess::append(program, std::move(task));
+            }
+        }
+        return;
+    }
+    // Strategy A: one copy per (channel-plane, output lane) column of t_b atoms.
+    {
+        Buffer temp = make_temp_for_chunk(0, cb);
+        const std::uint32_t align_m = align4(static_cast<std::uint32_t>(m_rows));
+        const std::uint32_t temp_plane_bytes = align_m * 8u;
+        const std::uint32_t temp_base =
+            static_cast<std::uint32_t>(BufferAccess::dma_address(temp));
+        for (std::uint32_t c_b = 0; c_b < cb; ++c_b) {
+            for (std::uint32_t j = 0; j < 4u; ++j) {
+                const std::uint64_t src =
+                    static_cast<std::uint64_t>(temp_base) +
+                    static_cast<std::uint64_t>(j) * temp_plane_bytes +
+                    static_cast<std::uint64_t>(c_b) * tb * 8u;
+                const std::uint64_t dst =
+                    static_cast<std::uint64_t>(out_base) +
+                    static_cast<std::uint64_t>(c_b * 4u + j) * 8u;
+                if (src > std::numeric_limits<std::uint32_t>::max() ||
+                    dst > std::numeric_limits<std::uint32_t>::max()) {
+                    throw Error(ErrorCode::Unsupported,
+                                "feature transpose scatter address is out of range");
+                }
+                RawTask task = make_layout_task(
+                    static_cast<std::uint32_t>(src), static_cast<std::uint32_t>(dst),
+                    1u, tb, 4u, 0u, 0u, 1u, 1u, 4u * tb, out_plane_bytes);
+                ProgramAccess::append(program, std::move(task));
+            }
+        }
     }
 
-    // Step 2: reorder the block grid from [c_b][t_b] to [t_b][c_b]. Each DPU
-    // task writes one target group plane (a full C-row block column).
-    const std::uint32_t line_field = (tb - 1u) * 4u;
-    if (line_field > 8191u) {
-        throw Error(ErrorCode::Unsupported,
-                    "feature transpose block-grid notch exceeds the RDMA field");
-    }
-    const std::uint32_t line_notch = line_field << 19;
-    const std::uint32_t plane_bytes = cb * 32u;
-    for (std::uint32_t tbi = 0; tbi < tb; ++tbi) {
-        RawTask task = make_layout_task(
-            processed_addr + tbi * 32u, output_addr + tbi * plane_bytes, 4u, cb,
-            4u, line_notch, 0u, 4u, cb, 4u, plane_bytes);
-        ProgramAccess::append(program, std::move(task));
-    }
 }
 
 }  // namespace rknpu::arch::rk356x

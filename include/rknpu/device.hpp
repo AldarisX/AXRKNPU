@@ -62,8 +62,12 @@ public:
 
 private:
     explicit Buffer(std::shared_ptr<detail::BufferState> state);
+    Buffer(std::shared_ptr<detail::BufferState> state, std::size_t offset_bytes,
+           std::size_t size_bytes);
 
     std::shared_ptr<detail::BufferState> state_;
+    std::size_t offset_bytes_ = 0;
+    std::size_t size_ = 0;
 
     friend class Device;
     friend struct detail::BufferAccess;
@@ -133,6 +137,11 @@ public:
     // architecture's aligned C2 storage. Public feature operators exchange
     // these tensors; shape validation is deferred to each operator.
     Tensor create_feature_tensor(const Shape& shape);
+    // Zero-copy Feature view at a byte offset inside an existing buffer. The
+    // view's storage matches an aligned FP16 Feature [C][H][W] and is validated
+    // against the underlying allocation; ops use the view's base address.
+    Tensor create_feature_view(const Buffer& buffer, const Shape& shape,
+                               std::size_t offset_bytes = 0) const;
 
     // Zero-copy view of a Feature tensor with another [C][H][W] shape.
     // The channel count and H*W must be preserved (the aligned C2 storage is

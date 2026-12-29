@@ -1,6 +1,7 @@
 #include "arch/rk356x/encoders.hpp"
 #include "arch/rk356x/sigmoid_lut.hpp"
 #include "arch/rk356x/exp_lut.hpp"
+#include "arch/rk356x/exp2_lut.hpp"
 
 #include "access.hpp"
 #include "program_internal.hpp"
@@ -275,7 +276,8 @@ void encode_activation(Program& program, const ActivationJob& job) {
         throw Error(ErrorCode::InvalidArgument,
                     "activation input and output buffers are required");
     }
-    if (job.op != ActivationOp::Sigmoid && job.op != ActivationOp::Exp) {
+    if (job.op != ActivationOp::Sigmoid && job.op != ActivationOp::Exp &&
+        job.op != ActivationOp::Exp2) {
         throw Error(ErrorCode::Unsupported,
                     "standalone activation is not implemented for this operation");
     }
@@ -326,10 +328,14 @@ void encode_activation(Program& program, const ActivationJob& job) {
                     "activation intermediate is outside the 32-bit address window");
     }
 
-    const auto& le_table = job.op == ActivationOp::Exp
-        ? exp_lut::kLeTable : sigmoid_lut::kLeTable;
-    const auto& lo_table = job.op == ActivationOp::Exp
-        ? exp_lut::kLoTable : sigmoid_lut::kLoTable;
+    const auto& le_table = job.op == ActivationOp::Exp2
+        ? exp2_lut::kLeTable
+        : (job.op == ActivationOp::Exp ? exp_lut::kLeTable
+                                      : sigmoid_lut::kLeTable);
+    const auto& lo_table = job.op == ActivationOp::Exp2
+        ? exp2_lut::kLoTable
+        : (job.op == ActivationOp::Exp ? exp_lut::kLoTable
+                                      : sigmoid_lut::kLoTable);
     RawTask le = make_lut_loader(false,
                                  static_cast<std::uint32_t>(intermediate_addr),
                                  le_table);

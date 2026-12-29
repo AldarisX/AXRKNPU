@@ -126,7 +126,8 @@ void encode_pool_public(Program& program, const Tensor& input,
 
 void encode_conv_public(Program& program, const Tensor& input,
                         const Buffer& weight, const Buffer* bias,
-                        const Tensor& output, const Conv2dAttrs& attrs) {
+                        const Tensor& output, const Conv2dAttrs& attrs,
+                        const Tensor* residual = nullptr) {
     const FeatureDims in = require_feature(input, "conv input");
     const FeatureDims out = require_feature(output, "conv output");
     if (attrs.kernel == 0 || attrs.stride == 0) {
@@ -171,6 +172,43 @@ void encode_conv_public(Program& program, const Tensor& input,
     job.depthwise = attrs.depthwise;
     job.activation = attrs.silu ? arch::Activation::SiLU : arch::Activation::None;
     job.input_layout = FeatureLayout::Aligned;
+    job.silu_scaled = attrs.silu_scaled;
+    job.silu_scaled_keep = attrs.silu_scaled_keep;
+    if (attrs.silu_scaled_keep && !attrs.silu_scaled) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "silu_scaled_keep requires silu_scaled=true");
+    }
+    if (attrs.silu_scaled) {
+        if (!attrs.silu) {
+            throw Error(ErrorCode::InvalidArgument,
+                        "scaled SiLU convolution requires silu=true");
+        }
+        if (residual != nullptr) {
+            throw Error(ErrorCode::Unsupported,
+                        "scaled SiLU convolution does not support residual Add");
+        }
+        if (out.c % 16u != 0 || out.c > 8192u || out.h > 8192u ||
+            out.w > 8192u) {
+            throw Error(ErrorCode::Unsupported,
+                        "scaled SiLU convolution requires N%16==0 and N/H/W <= 8192");
+        }
+    }
+    if (residual != nullptr) {
+        if (attrs.depthwise) {
+            throw Error(ErrorCode::Unsupported,
+                        "fused conv residual add does not support depthwise convolution");
+        }
+        if ((in.c != 8u && in.c % 16u != 0) || out.c % 8u != 0) {
+            throw Error(ErrorCode::Unsupported,
+                        "fused conv residual add requires C=8/C%16==0 and N%8==0");
+        }
+        const FeatureDims res = require_feature(*residual, "conv residual");
+        if (res.c != out.c || res.h != out.h || res.w != out.w) {
+            throw Error(ErrorCode::InvalidArgument,
+                        "conv residual must have the same shape as the output");
+        }
+        job.residual = &residual->buffer();
+    }
     architecture_of(program).encode_conv2d(program, job);
 }
 
@@ -230,6 +268,23 @@ void encode_conv_compact_c3_public(Program& program, const Buffer& input,
     job.depthwise = false;
     job.activation = attrs.silu ? arch::Activation::SiLU : arch::Activation::None;
     job.compact_c3 = true;
+    job.silu_scaled = attrs.silu_scaled;
+    job.silu_scaled_keep = attrs.silu_scaled_keep;
+    if (attrs.silu_scaled_keep && !attrs.silu_scaled) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "silu_scaled_keep requires silu_scaled=true");
+    }
+    if (attrs.silu_scaled) {
+        if (!attrs.silu) {
+            throw Error(ErrorCode::InvalidArgument,
+                        "scaled SiLU compact convolution requires silu=true");
+        }
+        if (out.c % 16u != 0 || out.c > 8192u || out.h > 8192u ||
+            out.w > 8192u) {
+            throw Error(ErrorCode::Unsupported,
+                        "scaled SiLU compact convolution requires N%16==0 and N/H/W <= 8192");
+        }
+    }
     architecture_of(program).encode_conv2d(program, job);
 }
 
@@ -259,6 +314,13 @@ void Program::conv2d(const Tensor& input, const Buffer& native_weight,
                      const Buffer& bias, const Tensor& output,
                      const Conv2dAttrs& attrs) {
     encode_conv_public(*this, input, native_weight, &bias, output, attrs);
+}
+
+void Program::conv2d_add(const Tensor& input, const Buffer& native_weight,
+                         const Buffer& bias, const Tensor& residual,
+                         const Tensor& output, const Conv2dAttrs& attrs) {
+    encode_conv_public(*this, input, native_weight, &bias, output, attrs,
+                       &residual);
 }
 
 void Program::max_pool2d(const Tensor& input, const Tensor& output,

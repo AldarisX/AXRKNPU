@@ -48,18 +48,18 @@ offset(n, k) = (n / 8) * (K / 16) * 8 * 16
 ```
 
 - 已验证（FP16 输出与 FP16 舍入操作数的 CPU 参考）：normal/native A 的 `4x64x32`、`8x64x32`、`16x128x64`、`4x32x16`、`6x32x16`（M 非4倍数）、`64x256x128`、`400x32x400`，以及同一 Program 双任务链；最大误差 0。`M=1` 报 `Unsupported`。
-- 单任务 A 输入上限约 32KiB（M=40,K=400 通过，M=41 起错误）。`matmul_normal_a`/`matmul_native_a` 现在自动按 M 分块（每块 A≤32KiB），每块写临时 C-feature 后用 DPU 行拷贝拼回完整输出；已验证 41x400x64、400x400x64、400x400x400。
+- 单数据 bank 时 A 输入上限约 32KiB（M=40,K=400 通过，M=41 起错误）。编码器现在按 B 权重占用在 8 个 CBUF bank 之间分配 A 的数据 bank：normal A 最多 7 个（每 tile 最多 2047 行且受 bank 容量约束），A-native 保守限制为 2 个数据 bank；每个 tile 写临时 C-feature 后用 DPU 行拷贝拼回完整输出。已验证 41x400x64、400x400x64、400x400x400；M 上限提高到 16384。MatMul B native 布局与 1x1 dense 卷积权重布局相同，1x1 卷积可直接使用 MatMul B 打包结果。输出逻辑形状仍为 `[N][M][1]`，但 DPU 写入时把 M 维作为宽 W：单 tile 路径用 `W=M,H=1`，分块路径在所有保持最小 tile 数的方案中选择最大的 M 因数作为 `out_w`（`out_w≤min(2047,max_tile_rows)`），每块仍写临时 Feature 再按宽行拷贝拼回。`m=1024,k=16,n=16` 从约 0.22 ms 降到约 0.09 ms，`m=1024,k=16,n=256` 从约 1.24 ms 降到约 0.22 ms；400×400 transpose 的 grouped MatMul 从约 2.8 ms 降到约 0.8 ms。
 - 厂商 MatMul API 另有 FP16→FP32 输出和 AC_layout=1 native 模式；本库不提供这些模式。早期 C-normal FP32/C-native/C-normal FP16 实验均未进入正式 API，相关代码和测试已移除。C-feature FP16 输出是目前唯一使用的 MatMul 结果布局。
 
 ### 2.3 Feature↔normal 布局转换、逻辑 Feature 转置与 attention（已实现）
 
 - `Program::feature_to_normal`：Feature `[C][H][W]`（按 `t=h*W+w` 展平）→ 连续 FP16 normal `[T][C]`，`normal[t,c]=feature[c,h,w]`。每个 token 一个 DPU 任务：RDMA 输入 `W=1,H=1,C=C`，surface notch `(align4(T)-1)*8`；DPU 输出 `W=C/4,H=1,C=4`，输出 plane stride `C*2`；需要 `C%16==0`。
 - `Program::normal_to_feature`：normal `[T][C]` → Feature `[C][H][W]`，每4通道组一个任务（line notch `((C-4)/4)<<19`，输出 `W=1,H=T,C=4`）；需要 `C%16==0`，T≤8192。
-- `Program::transpose_feature`：Feature 逻辑转置 `[C][H][W]→[T][C][1]`。要求 C%4==0、T%4==0、2≤blocks≤16384（blocks=(C/4)*(T/4)）。`C%16==0 && T%8==0 && C<=1024` 时走快速路径：`feature_to_normal` → `pack_matmul_b_transposed` → C×C identity MatMul，400×400 实测约 8.3 ms；其余形状走 4×4 块转置（`normal_to_feature` + 16×16 置换 MatMul + `feature_to_normal`，块批次 256，块网格 line-notch DPU 拷贝，每个 t_b 一个任务）。已验证 16x16、4x4x2、32x8x2、64x64、64x400、400x400 全部逐元素一致。
+- `Program::transpose_feature`：Feature 逻辑转置 `[C][H][W]→[T][C][1]`。要求 C%4==0、T%4==0、2≤blocks≤16384（blocks=(C/4)*(T/4)）。实现为 4×4 块转置：把连续 4 个块合并成 64 值 super-row，用 64×64 块对角置换 MatMul（A 使用最多 7 个数据 bank）一次转置多个块，再用 T/4 个 DPU strided copy 写回 `[T][C]` Feature；`T/4` 不能被 4 整除时退回 16×16 块 MatMul + 分块 scatter。已验证 16x16、4x4x2、32x8x2、64x64、64x400、400x400 全部逐元素一致；400×400 当前约 1.8 ms（宽输出 MatMul 改造后，scatter 仍约 1.0 ms）。
 - `Program::softmax` 的可选 `scale` 折叠进 Exp 前的 `scale/2` 广播向量，计算 `softmax(scale*input)`；max 取负后用一次广播 Add 完成减 max，行 sum 直接用广播 Div 写输出，省去两个全张量缓冲/整张量 pass。
 - 完整单 head attention：`feature_to_normal(Q)`→打包 B(q)→`matmul_native_a(K,q)` 分数→`softmax`→`transpose_feature(P)`、`transpose_feature(V)`→`feature_to_normal(V_T)` 得 v normal→打包 B=v^T→`matmul_native_a(P_T,vT)` 得到 `C=hd,H=queries` 输出。T=64/400、dim=32、hd=64 通过：概率误差约 `7.4e-5`/`1.2e-5`，输出误差约 `7.4e-5`/`1.7e-5`。
-- 新增 `Device::reshape_feature`（C 与 H*W 不变的零拷贝 Feature 视图）和 `Program::scale`（每通道广播 Mul 的标量乘法，C%16）；`test_attention_block` 已按 yolo11n 尺寸（C=128,nh=2,kd=32,hd=64,T=400）验证完整多头 attention 模块：qkv Conv+bias+SiLU→split/reshape→每 head QK/scale/Softmax/转置/PV→concat→pe depthwise+bias+SiLU→Add→proj Conv+bias+SiLU，各阶段与 CPU 0 mismatch（qkv 4.2e-4、head 9.1e-5、pe/proj 3.2e-4、Add 0）。
-- PSABlock residual/FFN 与 C2PSA wrapper 已在 `test_attention_block` 中与 CPU 分阶段对齐（Add 0 mismatch，FFN/cv1/cv2 误差约 3.5e-4）；SPPF 完整块（大 C MaxPool+concat+conv）在 `test_sppf_block` 中验证（最大误差约 3.5e-4），MaxPool/Upsample 大形状全部 0 mismatch（ctest 23/23）。剩余仅为 yolo.cpp 后端接线/端到端模型（由用户完成）；`Program::scale` 当前只支持标量 Mul。
+- 新增 `Device::reshape_feature`（C 与 H*W 不变的零拷贝 Feature 视图）、`Device::create_feature_view(buffer, shape, offset)`（在已有 Buffer 的 16 字节对齐偏移处创建零拷贝 Feature 视图，用于图级 concat/split 别名）和 `Program::scale`（每通道广播 Mul 的标量乘法，C%16）；`test_attention_block` 已按 yolo11n 尺寸（C=128,nh=2,kd=32,hd=64,T=400）验证完整多头 attention 模块：qkv Conv+bias+SiLU→split/reshape→每 head QK/scale/Softmax/转置/PV→concat→pe depthwise+bias+SiLU→Add→proj Conv+bias+SiLU，各阶段与 CPU 0 mismatch（qkv 4.2e-4、head 9.1e-5、pe/proj 3.2e-4、Add 0）。
+- PSABlock residual/FFN 与 C2PSA wrapper 已在 `test_attention_block` 中与 CPU 分阶段对齐（Add 0 mismatch，FFN/cv1/cv2 误差约 3.5e-4）；SPPF 完整块（大 C MaxPool+concat+conv）在 `test_sppf_block` 中验证（最大误差约 3.5e-4），MaxPool/Upsample 大形状全部 0 mismatch（ctest 27/27）。yolo.cpp 后端已接入端到端模型；`Program::scale` 当前只支持标量 Mul。
 
 ## 3. 稠密空间 FP16 卷积
 
@@ -140,9 +140,11 @@ DPU（FP16 输出，C2=4 平面）：
 - LUT loader 任务：`enable_mask=op_enable=0x18`，`op_idx=1`，`int_mask=0x300`；body 584 word = 69 个 DPU/DPU_RDMA 配置 word + `0x4100` 访问配置（LE 表 `0x20000`、LO 表 `0x30000`）+ 514 个 `0x4104` 数据 word。LE/LO 表固定，完整数据在 `src/arch/rk356x/silu_lut.hpp`。loader 的 DPU 源/目标字段 `0x4020`、`0x5018` 在厂商流中指向命令起始；本库指向卷积的 FP32 临时缓冲，数值验证通过。
 - 卷积+SiLU 任务：`enable_mask/op_enable=0x0f`（无 bias）或 `0x1f`（有 bias）。所有启用的 S_POINTER 写 `0x30`（CNA/CMAC/CORE/DPU，带 bias 时还有 DPU_RDMA）；`bias`-only 路径仍使用 `0x0e`。DPU 输出先写 FP32 临时缓冲：`DATA_FORMAT=0xa8000002`，`DST_SURF_STRIDE=16*align4(P)`，`SURFACE_ADD=32*align4(P)`（depthwise 为 `64*align4(P)`）。BN/EW/LUT 关键值：`0x4060=0x48`、`0x4064=0x80000000`、`0x4068=0x69840000`、`0x4070=0x302`、`0x4108=0x68`、`0x410c=0x50500`、`0x4110=0xffffc000`、`0x411c=0x4000`、`0x4128=0x40320000`、`0x412c=0x1a0`；其余 0x4100..0x412c 为 0。带 bias 时 `BS_CFG=0x158`，DPU_RDMA feature mode `0x5044` 为 `0x14040`（dense）/`0x14046`（depthwise）；不带 SiLU 的 bias-only 路径是 `0x2c040`/`0x2c046`。
 - 最后的 DPU-only 转换任务：`enable_mask=op_enable=0x18`，`DATA_FORMAT=0x54000002`（FP32 入、FP16 出），读取上一任务的 FP32 临时缓冲（DPU_RDMA `0x5018`/`0x5038`）并写到最终 FP16 输出（DPU `0x4020`）。常量 `0x4040=0x4060=0x42`、`0x4048=0x4068=0x22cd0000`、`0x4070=0x383`、DPU_RDMA `0x5044=0x2c041`；`0x4024=0x40c0=8*align4(P)`；`0x504c=(align4(P)-P)*16`（P=25 时为 `0x30`，P=30 时为 `0x20`，P=9216 时为 0）。无 bias 的厂商转换任务是 59 word 的短 DPU_RDMA 配置；bias+SiLU 使用 69 word 的完整配置（额外写 `0x501c/0x5024/0x5028/0x5030/0x5034/0x503c/0x5040/0x5048/0x5064/0x5068`）。本库按是否有 bias 复现这两种形式。
+- 残差 Add 融合（`Program::conv2d_add`）：SiLU 路径在最后的转换任务中启用 EW RDMA：`EW_CFG 0x4070=0x100002d0`，`ERDMA_CFG 0x5034=0x40000004`，`EW_BASE_ADDR 0x5038=残差地址`，`0x503c=EW surface stride-8`、`0x5040=EW surface stride`。RK3566 的残差读取与 FP32 中间读取共用 `0x504c` surface notch；仅当 `align4(Hout*Wout)==Hout*Wout`（`H*W` 为 4 的倍数）时 FP32 与 FP16 两个平面 gap 都为 0，因此 SiLU 残差融合限制在 `H*W%4==0` 并已验证 160×160 分 band 形状。无 SiLU 路径在卷积 band 任务的 DPU EW 阶段读取残差（同样 `EW_CFG=0x100002d0`、`ERDMA_CFG=0x40000004`、`0x5038/0x503c/0x5040`），并把 `0x504c` 设为 residual band 的 surface notch；已验证非对齐 5×5 与 64×64 分 band 形状。C=8 输入的 pad-in wrapper 会把 residual 传入内层卷积；N=4 的 pad-out wrapper 拒绝 residual。depthwise 残差融合不支持（实验结果为错误/超时），公开 API 会报 `Unsupported`。
 - 提交必须使用 **PC-only job flags `0x1`**；S_POINTER 也必须和融合任务一致为 `0x30`。实测用 `0x5` 或 S_POINTER `0x0e` 时任务能完成但 SiLU 结果错误。20 次独立进程、140 次融合提交在 RK3566 上全部通过。
 - 自研命令已验证：dense `C=16/32`、`N=8/16/32`、`K=1/3`、stride=1、pad=0/1，depthwise `C=16/32`、`K=3`、stride=1、pad=1，均可选 FP32 bias；与 CPU FP32 参考相比最大绝对误差约 `1e-5` 到 `6e-4`（主要是最终 FP16 输出舍入）。
 - SiLU 已实现为卷积/深度卷积的融合属性（`Conv2dJob::activation`），并新增独立 `Program::silu`（Sigmoid LUT + EW Mul）和 `Program::relu`（Sub 零缓冲 + EW Max）组合；固定 LUT 的域来自厂商 FP16 参考，尚未系统测试超出该域的大输入/饱和行为。
+- **缩放 SiLU（`Conv2dAttrs::silu_scaled` / `silu_scaled_keep`）**：为把融合 SiLU 的中间缓冲从 FP32 降到 FP16，调用方先按 `kSiluScaledWeightScale = 1/22.13043` 预缩放卷积权重和 bias，使 LUT 输入落在 `u=x/22.13`；编码器加载 `src/arch/rk356x/silu_lut_scaled.hpp`（沿用原 SiLU LUT 节点映射 LE `u=-5.8+0.011328*i`、LO `u=0+0.011328*i`，表值为 `256*SiLU(22.13*u)`），DPU 直接写 FP16 中间缓冲（`0x48000002`/`8` 字节 stride）。默认路径追加一个每通道广播 Mul 任务，把中间值乘 `kSiluScaledRestore = 1/256`（half `0x1c00`）写成最终 FP16 输出；`silu_scaled_keep=true` 时跳过 Mul，输出保持约 256 倍，要求消费者把 `kSiluScaledRestore` 乘进输入权重。选 F≈22.13 是为了让恢复倍率成为精确的 2 的幂（权重和激活缩放无额外尾数舍入），同时让正区间硬件线性延伸段斜率与表内一致；实测高值延伸段斜率约 0.9998。FP16 中间值可表示 SiLU 幅值到约 256，表节点覆盖 x≈±128；测试图像实际 SiLU 峰值约 110。精度：`test_silu_scaled` 中 dense/depthwise/C8/compact 最大绝对误差约 6.8e-3，高幅值（到 150）约 0.25，两段卷积 keep 链约 2.0e-3；yolo 后端只在输出仅被单个后续卷积消费的层使用 keep 模式，恢复倍率折进消费者权重，避免额外的广播 Mul 和一次 FP16 舍入。该路径要求 `silu=true`、无 residual Add、`N%16==0`、`N/H/W<=8192`；`Program::conv2d_add` 的 residual 融合仍走原 FP32 中间路径。
 
 ### 3.6 空间 tiling 与权重流式加载
 
@@ -269,7 +271,7 @@ DPU_RDMA（target `0x2001`）：
 
 ## 6. FP16 Concat / Split（DPU copy）
 
-FP16 厂商 Concat/Split 模型显示：**独立的 Concat 输出和 Split 输出在硬件上是显式拷贝**，由 DPU-only + DPU_RDMA 的拷贝任务完成，而不是仅靠地址视图。调用方图级优化可以让生产者直接写到拼接后的槽位（零拷贝），但库的独立 Concat/Split 算子必须产生物理上连续的输出缓冲。
+FP16 厂商 Concat/Split 模型显示：**独立的 Concat 输出和 Split 输出在硬件上是显式拷贝**，由 DPU-only + DPU_RDMA 的拷贝任务完成，而不是仅靠地址视图。调用方图级优化可以让生产者直接写到拼接后的槽位（零拷贝），但库的独立 Concat/Split 算子必须产生物理上连续的输出缓冲。yolo.cpp RKNPU 后端已通过 `Device::create_feature_view` 实施该优化：Concat 的每个可别名输入由生产者直接写入拼接 Feature 的对应通道区，C2f/C3k2 的 Split 输入生产者直接写整段、Split 输出作为子视图并跳过 Split 拷贝。
 
 ### 6.1 任务组织与布局
 
@@ -394,7 +396,7 @@ FP16 的 EW 任务默认按紧凑 `H*W` 个像素的步进遍历输入通道组�
   - `flags=0x2`：device → CPU（invalidate，提交后读回）；
   - `flags=0x3`：两者（分配/清零后）。
 - 厂商 runtime 的顺序是 memcreate→memmap→`MEM_SYNC(0x3)`，提交前对任务/寄存器/输入做 `0x1`，提交后对输出做 `0x2`。`size` 使用驱动记录的请求长度，不能超过它；本库使用页对齐分配，但 `MEM_SYNC` 提交 `user_size`（原始请求字节数），超过时会返回 `EINVAL`。
-- 本库修复前没有 `MEM_SYNC`，且 BO flags=0：NPU 会偶尔读不到 CPU 刚写入的任务描述符/输入，表现为 task counter 0、submit 超时，之后该进程的后续 job 持续超时。已知良好的厂商任务通过本库 replay 也会超时，证明不是算子编码问题。加入上述 flags、分配后 `0x3` 同步，以及 `Program::submit` 前 `0x1` / 后 `0x2` 同步后，完整 `ctest` 连续两次通过。直接对 flags=0 的 BO 做 `MEM_SYNC` 会返回 `EINVAL`。
+- 本库修复前没有 `MEM_SYNC`，且 BO flags=0：NPU 会偶尔读不到 CPU 刚写入的任务描述符/输入，表现为 task counter 0、submit 超时，之后该进程的后续 job 持续超时。已知良好的厂商任务通过本库 replay 也会超时，证明不是算子编码问题。现在使用 profile 的 cacheable 分配标志，分配后做 `0x3` 同步；host 访问边界做缓存维护（`Buffer::write` 后 `0x1`，`Buffer::read` 前 `0x2`），`Program::submit` 不再重复遍历 retained 缓冲。命令缓冲按 Program 缓存并按 generation 失效。完整 `ctest` 连续通过。直接对 flags=0 的 BO 做 `MEM_SYNC` 会返回 `EINVAL`。
 - 设备分配后仍先清零整个 BO，再同步；这保证 NPU 读到的行/原子填充区是确定的零，同时不会留下覆盖 NPU 结果的脏 cache line。
 
 ## 10. 独立 LUT 激活（Sigmoid）与 Exp 基础
@@ -406,7 +408,7 @@ FP16 的 EW 任务默认按紧凑 `H*W` 个像素的步进遍历输入通道组�
   - 程序使用 job flags `0x1`（PC-only），中间缓冲为每 4 通道组 `align4(H*W)*16` 字节的 FP32 LUT 域数据，由转换任务写回 FP16 Feature tensor。
   - 表数据：`src/arch/rk356x/sigmoid_lut.hpp` 中 LE/LO 各 514 项，取自 `ref_sigmoid` 抓取；loader 的 584-word 结构及 `0x4100` 分支选择与 SiLU loader 相同。
 - 板端验证：C=4/8/16/32，H/W 覆盖 5x5、6x6、8x8、4x4、8x10 等 aligned 形状，Sigmoid 与 CPU 的最大误差约 `4.7e-4`，与厂商 Sigmoid 参考一致。`Program::sigmoid` 已通过 `program_api` 测试。
-- **Exp LUT 已生成并验证**：在 standalone Sigmoid 的输入缩放和 LUT 配置下，用自定义 ramp 表探测得到表节点映射：LE 表第 i 项对应 `x ≈ -6.31104 + 0.01232895*i`（x≤0），LO 第 i 项对应 `x ≈ 0.000102 + 0.01232865*i`（x≥0）。因此生成 LE 表 `Q15(exp(x))`（i=0..512），LO 在 x>0 截到 32767；x=0 使用 LO[0]，LE/LO 的最后一项保留 vendor framing 的“entry1 重复”。硬件在 x∈[-6,0] 的 Exp 与 CPU 最大绝对误差约 1.1e-3（相对误差 <0.7%，`tests/test_exp_lut.cpp`）。该表在 `src/arch/rk356x/exp_lut.hpp`，当前仅覆盖 x≤0；需要 Softmax 先逐行减 max，并通过 `exp(x)=exp(x/2)^2` 等组合扩展动态范围。逐行 max/sum 归约、广播和 Softmax 已实现；Feature↔normal 转换与 QK+Softmax 也已验证，PV 仍需一次逻辑转置。
+- **Exp LUT 已生成并验证**：在 standalone Sigmoid 的输入缩放和 LUT 配置下，用自定义 ramp 表探测得到表节点映射：LE 表第 i 项对应 `x ≈ -6.31104 + 0.01232895*i`（x≤0），LO 第 i 项对应 `x ≈ 0.000102 + 0.01232865*i`（x≥0）。因此生成 LE 表 `Q15(exp(x))`（i=0..512），LO 在 x>0 截到 32767；x=0 使用 LO[0]，LE/LO 的最后一项保留 vendor framing 的“entry1 重复”。硬件在 x∈[-6,0] 的 Exp 与 CPU 最大绝对误差约 1.1e-3（相对误差 <0.7%，`tests/test_exp_lut.cpp`）。该表在 `src/arch/rk356x/exp_lut.hpp`，仅覆盖 x≤0；另在 `src/arch/rk356x/exp2_lut.hpp` 生成同一节点映射下的 `Q15(exp(2*x))` 表，Softmax 将输入预缩放为 `scale/2` 后直接查该表得到 `exp(scale*(input-max))`，删除原先的 `exp(x/2)^2` 平方 pass（每 head 省一次全张量 Mul）。逐行 max/sum 归约、广播和 Softmax 已实现；Feature↔normal 转换与 QK+Softmax 也已验证，PV 仍需一次逻辑转置。
 
 ## 11. Softmax 归约、广播与布局研究
 
@@ -450,7 +452,7 @@ FP16 的 EW 任务默认按紧凑 `H*W` 个像素的步进遍历输入通道组�
   - 构造单 DPU copy 任务，RDMA 源几何 `W=T,H=G,C=4`（读 `[G][T][4]`）、DPU 输出几何 `W'=G,H'=T,C'=4`（写 `[T][G][4]`），期望完成 C2=4 特征到 normal 的转置。
   - 实测（G=4,T=8,C=4）输出是源数据的线性顺序拷贝，而不是 H/W 对调后的转置；说明 DPU 不会因为源/目标几何不同而执行转置。布局转换仍需利用 line/surface notch 的外层重排，或引入 EW/shift/conv 等新机制。
 - **纯 NPU Softmax（已实现并验证）**：
-  - `Program::softmax` 处理 `[C][H][1]` Feature，要求 `C%16==0`、`H<=1022`，每个通道沿 H 归一化。算法全在 NPU：`Sub(input,input)` 生成全形状零 → 链式 PPU MaxPool(K8x1, stride8, 每级 pad_bottom 补齐) 求行 max；DPU copy 将 `[C,1,1]` 对齐特征（plane stride 32）压成紧凑 `[C]`（输出 plane stride 8、RDMA 输入 notch 24）；`broadcast Add(0, max_compact)` 得到全形状 max；`Sub(input, full_max)` 得 `x-max`；`broadcast Mul(shifted, 0.5_compact)`；内部 Exp LUT；同形状 Mul 平方；链式 depthwise 3x3（中心列 ones、stride3、pad_left/right1、每级 pad_bottom）求行 sum；同样压成紧凑 sum、`broadcast Add(0,sum_compact)`；最后同形状 Div。
+  - `Program::softmax` 处理 `[C][H][1]` Feature，要求 `C%16==0`、`H<=1022`，每个通道沿 H 归一化。算法全在 NPU：`Sub(input,input)` 生成全形状零 → 链式 PPU MaxPool(K8x1, stride8, 每级 pad_bottom 补齐) 求行 max；DPU copy 将 `[C,1,1]` 对齐特征（plane stride 32）压成紧凑 `[C]`（输出 plane stride 8、RDMA 输入 notch 24）；`broadcast Add(0, max_compact)` 得到全形状 max；`Sub(input, full_max)` 得 `x-max`；`broadcast Mul(shifted, 0.5_compact)`；内部 Exp2 LUT（直接输出 exp(2*u)，不再平方）；链式 depthwise 3x3（中心列 ones、stride3、pad_left/right1、每级 pad_bottom）求行 sum；同样压成紧凑 sum、`broadcast Add(0,sum_compact)`；最后同形状 Div。
   - 归约原语在 H=2..400 已分别验证 CPU 精确；Softmax 在 C=16/32、H=1/2/3/8/9/16/31/64/400 验证，最大绝对误差约 8.5e-4，通道和误差约 7.5e-4（`test_softmax`）。限制：仅 `[C,H,1]` 布局、C%16、H≤1022；其他 attention 布局由 transpose/head 方案另行处理。
   - 该实现不需要广播 Sub：max/sum 先广播成全形状 max/sum，再用已支持的同形状 Sub/Div 完成；因此目前公开的 broadcast Sub 仍报 Unsupported。
 - **C=8 输入 / N=4 输出 dense conv（已实现并验证）**：
@@ -463,7 +465,7 @@ FP16 的 EW 任务默认按紧凑 `H*W` 个像素的步进遍历输入通道组�
   - 将该原语泛化到一般 normal `[K,N]`、A/C native 及 head/reshape/transpose 布局；
   - 实现基于 conv/depthwise/MatMul 的 sum 归约（PPU MaxPool 的 C=4、矩形核和宽度分条已支持，可用于行 max）；
   - 实现可用的 H/W 向广播（MatMul outer product 或 identity conv 展开）或采用 per-channel 布局并配配套布局转换；
-  - 已完成 Feature 逻辑转置、单 head attention、C2PSA 多头 attention、PSABlock residual/FFN、C2PSA wrapper、SPPF 完整块和大 C MaxPool/Upsample 回归（ctest 23/23）；
+  - 已完成 Feature 逻辑转置、单 head attention、C2PSA 多头 attention、PSABlock residual/FFN、C2PSA wrapper、SPPF 完整块和大 C MaxPool/Upsample 回归（ctest 27/27）；
   - 由用户在 yolo.cpp 项目中完成后端接线与 YOLO11/26 端到端模型验证（本库不修改 yolo.cpp）。
 
 ## 12. 参考与限制

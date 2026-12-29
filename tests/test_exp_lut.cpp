@@ -47,33 +47,42 @@ int main() {
         }
         device.write_feature(input, host);
         auto state = rknpu::detail::DeviceAccess::state(device);
-        rknpu::arch::ActivationJob job;
-        job.input = &input.buffer();
-        job.output = &output.buffer();
-        job.h = h;
-        job.w = w;
-        job.c = c;
-        job.op = rknpu::arch::ActivationOp::Exp;
-        Program program(device);
-        state->architecture->encode_activation(program, job);
-        program.submit();
-        const std::vector<float> got = device.read_feature(output);
-        double max_abs = 0.0;
-        double max_rel = 0.0;
-        double worst = 0.0;
-        for (std::size_t i = 0; i < got.size(); ++i) {
-            const double expected = std::exp(static_cast<double>(host[i]));
-            const double error = std::fabs(static_cast<double>(got[i]) - expected);
-            if (error > max_abs) {
-                max_abs = error;
-                worst = host[i];
+        auto run_op = [&](rknpu::arch::ActivationOp op, const char* name) {
+            rknpu::arch::ActivationJob job;
+            job.input = &input.buffer();
+            job.output = &output.buffer();
+            job.h = h;
+            job.w = w;
+            job.c = c;
+            job.op = op;
+            Program program(device);
+            state->architecture->encode_activation(program, job);
+            program.submit();
+            const std::vector<float> got = device.read_feature(output);
+            double max_abs = 0.0;
+            double max_rel = 0.0;
+            double worst = 0.0;
+            const double factor =
+                op == rknpu::arch::ActivationOp::Exp2 ? 2.0 : 1.0;
+            for (std::size_t i = 0; i < got.size(); ++i) {
+                const double expected =
+                    std::exp(factor * static_cast<double>(host[i]));
+                const double error = std::fabs(static_cast<double>(got[i]) - expected);
+                if (error > max_abs) {
+                    max_abs = error;
+                    worst = host[i];
+                }
+                if (expected > 1e-6) {
+                    max_rel = std::max(max_rel, error / expected);
+                }
             }
-            if (expected > 1e-6) {
-                max_rel = std::max(max_rel, error / expected);
-            }
-        }
-        std::printf("Exp LUT: max_abs=%g max_rel=%g at x=%g\n", max_abs, max_rel, worst);
-        return max_abs <= 2e-3 ? 0 : 1;
+            std::printf("%s LUT: max_abs=%g max_rel=%g at x=%g\n", name, max_abs,
+                        max_rel, worst);
+            return max_abs <= 2e-3;
+        };
+        return (run_op(rknpu::arch::ActivationOp::Exp, "Exp") &&
+                run_op(rknpu::arch::ActivationOp::Exp2, "Exp2"))
+                   ? 0 : 1;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "Exp LUT test failed: %s\n", error.what());
         return 1;

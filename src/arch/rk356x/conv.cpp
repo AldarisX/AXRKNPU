@@ -1,5 +1,6 @@
 #include "arch/rk356x/encoders.hpp"
 #include "arch/rk356x/silu_lut.hpp"
+#include "arch/rk356x/silu_lut_scaled.hpp"
 
 #include "access.hpp"
 #include "program_internal.hpp"
@@ -50,7 +51,8 @@ std::uint32_t align4(std::uint32_t value) {
     return (value + 3u) & ~3u;
 }
 
-RawTask make_silu_lut_loader(bool linear_only, std::uint32_t dummy_addr) {
+RawTask make_silu_lut_loader(bool linear_only, std::uint32_t dummy_addr,
+                             bool scaled) {
     RawTask task;
     task.op_idx = 1;
     task.enable_mask = 0x18;
@@ -117,8 +119,9 @@ RawTask make_silu_lut_loader(bool linear_only, std::uint32_t dummy_addr) {
     reg(body, kTargetDpuRdma, 0x5068, 0x01010101);
 
     reg(body, kTargetDpu, 0x4100, linear_only ? 0x00030000u : 0x00020000u);
-    const auto& table =
-        linear_only ? silu_lut::kLoTable : silu_lut::kLeTable;
+    const auto& table = scaled
+        ? (linear_only ? silu_lut_scaled::kLoTable : silu_lut_scaled::kLeTable)
+        : (linear_only ? silu_lut::kLoTable : silu_lut::kLeTable);
     for (std::uint32_t value : table) {
         reg(body, kTargetDpu, 0x4104, value);
     }
@@ -129,7 +132,8 @@ RawTask make_silu_output_converter(const Buffer& output,
                                    const Buffer& intermediate,
                                    std::uint32_t hout, std::uint32_t wout,
                                    std::uint32_t n,
-                                   std::uint32_t pixels_aligned, bool full) {
+                                   std::uint32_t pixels_aligned, bool full,
+                                   const Buffer* residual = nullptr) {
     RawTask task;
     task.op_idx = 1;
     task.enable_mask = 0x18;
@@ -209,6 +213,18 @@ RawTask make_silu_output_converter(const Buffer& output,
         reg(body, kTargetDpuRdma, 0x5044, 0x0002c041);
         reg(body, kTargetDpuRdma, 0x504c, notch);
     }
+    if (residual != nullptr) {
+        const std::uint32_t residual_addr =
+            static_cast<std::uint32_t>(BufferAccess::dma_address(*residual));
+        const std::uint32_t ew_surf_stride = 8u * pixels_aligned;
+        // Enable the EW RDMA second operand (FP16 feature) and add it after
+        // the FP32 LUT-domain scaling in the same DPU task.
+        reg(body, kTargetDpu, 0x4070, 0x100002d0u);
+        reg(body, kTargetDpuRdma, 0x5034, 0x40000004u);
+        reg(body, kTargetDpuRdma, 0x5038, residual_addr);
+        reg(body, kTargetDpuRdma, 0x503c, ew_surf_stride - 8u);
+        reg(body, kTargetDpuRdma, 0x5040, ew_surf_stride);
+    }
     return task;
 }
 
@@ -230,7 +246,11 @@ RawTask build_conv_task(std::uint32_t w, std::uint32_t c, std::uint32_t n,
                         std::uint32_t bias_addr, std::uint32_t weight_bytes,
                         const ConvBand& band, std::uint32_t data_banks,
                         std::uint32_t weight_banks, bool weight_reuse,
-                        bool depthwise, bool silu, bool compact_c3) {
+                        bool depthwise, bool silu, bool compact_c3,
+                        bool silu_fp16 = false,
+                        std::uint32_t residual_band_addr = 0,
+                        std::uint32_t residual_surf_stride = 0,
+                        std::uint32_t residual_notch = 0) {
     const std::uint32_t logical_c = compact_c3 ? 3u : c;
     // FEATURE_GRAINS is limited by the rows fetched for this band:
     // min(Hin, stride + kernel + stride*floor(16/Wout)).
@@ -322,13 +342,16 @@ RawTask build_conv_task(std::uint32_t w, std::uint32_t c, std::uint32_t n,
     reg(body, kTargetCore, 0x3014, n - 1u);
     reg(body, kTargetCore, 0x302c, 0);
 
-    // FP16 accumulator input and the DPU output format. SiLU first writes an
-    // FP32 intermediate; a following DPU-only task converts it to FP16.
+    // FP16 accumulator input and the DPU output format. Regular SiLU first
+    // writes an FP32 intermediate that a following DPU-only task converts to
+    // FP16; scaled SiLU writes the scaled FP16 intermediate directly.
     reg(body, kTargetDpu, 0x400c, depthwise ? 0x00000138 : 0x00000108);
-    reg(body, kTargetDpu, 0x4010, silu ? 0xa8000002 : 0x48000002);
+    reg(body, kTargetDpu, 0x4010,
+        silu && !silu_fp16 ? 0xa8000002 : 0x48000002);
     reg(body, kTargetDpu, 0x4014, 0);
     reg(body, kTargetDpu, 0x4020, output_addr);
-    reg(body, kTargetDpu, 0x4024, (silu ? 16u : 8u) * pixels_aligned);
+    reg(body, kTargetDpu, 0x4024,
+        (silu && !silu_fp16 ? 16u : 8u) * pixels_aligned);
     reg(body, kTargetDpu, 0x4030, wout - 1u);
     reg(body, kTargetDpu, 0x4034, band.out_rows - 1u);
     reg(body, kTargetDpu, 0x4038, 0);
@@ -354,8 +377,8 @@ RawTask build_conv_task(std::uint32_t w, std::uint32_t c, std::uint32_t n,
         reg(body, kTargetDpu, offset, 0);
     }
     reg(body, kTargetDpu, 0x40c0,
-        (silu ? (depthwise ? 64u : 32u)
-              : (depthwise ? 32u : 16u)) *
+        (silu && !silu_fp16 ? (depthwise ? 64u : 32u)
+                            : (depthwise ? 32u : 16u)) *
             pixels_aligned);
     reg(body, kTargetDpu, 0x40c4, 0);
     for (std::uint32_t i = 0; i < 12; ++i) {
@@ -385,6 +408,17 @@ RawTask build_conv_task(std::uint32_t w, std::uint32_t c, std::uint32_t n,
         reg(body, kTargetDpuRdma, 0x504c, 0);
         reg(body, kTargetDpuRdma, 0x5064, 0);
         reg(body, kTargetDpuRdma, 0x5068, 0x01010101);
+    }
+    if (residual_band_addr != 0) {
+        // Add a same-shape FP16 residual Feature through the EW RDMA stage.
+        // Only the no-SiLU conv path uses this; SiLU adds the residual in the
+        // following FP32->FP16 converter task instead.
+        reg(body, kTargetDpu, 0x4070, 0x100002d0u);
+        reg(body, kTargetDpuRdma, 0x5034, 0x40000004u);
+        reg(body, kTargetDpuRdma, 0x5038, residual_band_addr);
+        reg(body, kTargetDpuRdma, 0x503c, residual_surf_stride - 8u);
+        reg(body, kTargetDpuRdma, 0x5040, residual_surf_stride);
+        reg(body, kTargetDpuRdma, 0x504c, residual_notch);
     }
     return task;
 }
@@ -519,7 +553,9 @@ void encode_conv_impl(Program& program, const Buffer& input,
                       uint32_t pad_bottom, uint32_t pad_left,
                       uint32_t pad_right, bool depthwise,
                       const Buffer* bias, bool silu,
-                      FeatureLayout input_layout, bool compact_c3) {
+                      FeatureLayout input_layout, bool compact_c3,
+                      const Buffer* residual = nullptr, bool silu_scaled = false,
+                      bool silu_scaled_keep = false) {
     if (h == 0 || w == 0 || c == 0 || n == 0 || kernel == 0 || stride == 0) {
         throw Error(ErrorCode::InvalidArgument, "convolution geometry must be non-zero");
     }
@@ -565,6 +601,30 @@ void encode_conv_impl(Program& program, const Buffer& input,
         input_layout != FeatureLayout::Aligned) {
         throw Error(ErrorCode::Unsupported, "unknown feature layout");
     }
+    if (residual != nullptr && !silu && bias == nullptr) {
+        throw Error(ErrorCode::Unsupported,
+                    "convolution residual add without SiLU requires bias");
+    }
+    if (silu_scaled) {
+        if (!silu) {
+            throw Error(ErrorCode::InvalidArgument,
+                        "scaled SiLU convolution requires SiLU activation");
+        }
+        if (residual != nullptr) {
+            throw Error(ErrorCode::Unsupported,
+                        "scaled SiLU convolution does not support residual Add");
+        }
+        const std::uint32_t hout = (h + pad_top + pad_bottom - kernel) / stride + 1;
+        const std::uint32_t wout = (w + pad_left + pad_right - kernel) / stride + 1;
+        if (n % 16u != 0 || n > 8192u || hout > 8192u || wout > 8192u) {
+            throw Error(ErrorCode::Unsupported,
+                        "scaled SiLU convolution requires N%16==0 and N/H/W <= 8192");
+        }
+    }
+    if (silu_scaled_keep && !silu_scaled) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "silu_scaled_keep requires silu_scaled=true");
+    }
     const std::uint32_t input_plane_pixels = input_layout == FeatureLayout::Aligned
         ? align4(h * w)
         : h * w;
@@ -591,9 +651,11 @@ void encode_conv_impl(Program& program, const Buffer& input,
     const std::uint64_t output_bytes = checked_bytes(
         static_cast<std::uint64_t>(n / 4) * pixels_aligned * 4, 2,
         "output tensor");
+    const bool silu_fp16 = silu_scaled;
+    const bool silu_keep = silu_scaled && silu_scaled_keep;
     const std::uint64_t intermediate_bytes = silu
         ? checked_bytes(static_cast<std::uint64_t>(n / 4) * pixels_aligned * 4,
-                        4, "SiLU intermediate tensor")
+                        silu_fp16 ? 2u : 4u, "SiLU intermediate tensor")
         : 0;
     if (input.size_bytes() < input_storage_bytes ||
         native_weight.size_bytes() < weight_bytes ||
@@ -604,7 +666,7 @@ void encode_conv_impl(Program& program, const Buffer& input,
 
     Buffer intermediate;
     std::uint64_t intermediate_addr = 0;
-    if (silu) {
+    if (silu && !silu_keep) {
         intermediate = DeviceAccess::allocate(
             ProgramAccess::state(program).device, intermediate_bytes, 0);
         intermediate_addr = BufferAccess::dma_address(intermediate);
@@ -634,7 +696,7 @@ void encode_conv_impl(Program& program, const Buffer& input,
     check_range(a_addr, input_storage_bytes, "input");
     check_range(b_addr, weight_bytes, "weight");
     check_range(output_addr, output_bytes, "output");
-    if (silu) {
+    if (silu && !silu_keep) {
         check_range(intermediate_addr, intermediate_bytes, "SiLU intermediate");
     }
     if (bias != nullptr) {
@@ -739,8 +801,32 @@ void encode_conv_impl(Program& program, const Buffer& input,
         oy += best_out;
     }
 
-    const std::uint64_t conv_output_base = silu ? intermediate_addr : output_addr;
-    const std::uint32_t conv_output_element = silu ? 4u : 2u;
+    std::uint64_t residual_base = 0;
+    const std::uint32_t residual_surf_stride = 8u * pixels_aligned;
+    if (residual != nullptr) {
+        if (silu && pixels_aligned != hout * wout) {
+            throw Error(ErrorCode::Unsupported,
+                        "SiLU convolution residual add requires H*W to be a multiple of 4");
+        }
+        const std::uint64_t output_bytes2 =
+            static_cast<std::uint64_t>(n / 4u) * pixels_aligned * 4u * 2u;
+        if (!residual->valid() || residual->size_bytes() < output_bytes2) {
+            throw Error(ErrorCode::InvalidArgument,
+                        "convolution residual buffer is too small");
+        }
+        residual_base = BufferAccess::dma_address(*residual);
+        if (residual_base == 0 ||
+            residual_base > std::numeric_limits<std::uint32_t>::max() ||
+            output_bytes2 > (std::uint64_t{1} << 32) - residual_base) {
+            throw Error(ErrorCode::Unsupported,
+                        "convolution residual is outside the 32-bit address window");
+        }
+        ProgramAccess::retain(program, *residual);
+    }
+    const std::uint64_t conv_output_base =
+        (silu && !silu_keep) ? intermediate_addr : output_addr;
+    const std::uint32_t conv_output_element =
+        silu ? (silu_fp16 ? 2u : 4u) : 2u;
     std::vector<RawTask> conv_tasks;
     conv_tasks.reserve(bands.size());
     for (std::size_t i = 0; i < bands.size(); ++i) {
@@ -758,6 +844,16 @@ void encode_conv_impl(Program& program, const Buffer& input,
                         "band buffer pointer is outside the 32-bit address window");
         }
         const bool weight_reuse = i > 0 && weight_can_reuse;
+        const std::uint32_t residual_band_addr =
+            (!silu && residual != nullptr)
+                ? static_cast<std::uint32_t>(
+                      residual_base +
+                      static_cast<std::uint64_t>(band.out_start) * wout * 8u)
+                : 0u;
+        const std::uint32_t residual_notch =
+            (!silu && residual != nullptr)
+                ? (pixels_aligned - band.out_rows * wout) * 8u
+                : 0u;
         conv_tasks.push_back(build_conv_task(
             w, c, n, kernel, stride, pad_left, h,
             compact_c3 ? (h * w) : input_plane_pixels, wout, pixels_aligned,
@@ -766,21 +862,25 @@ void encode_conv_impl(Program& program, const Buffer& input,
             static_cast<std::uint32_t>(out_ptr), bias != nullptr,
             static_cast<std::uint32_t>(bias_addr),
             static_cast<std::uint32_t>(weight_bytes), band, data_banks,
-            weight_banks, weight_reuse, depthwise, silu, compact_c3));
+            weight_banks, weight_reuse, depthwise, silu, compact_c3,
+            silu_fp16, residual_band_addr, residual_surf_stride, residual_notch));
     }
 
     if (silu) {
-        RawTask load_le = make_silu_lut_loader(
-            false, static_cast<std::uint32_t>(intermediate_addr));
-        RawTask load_lo = make_silu_lut_loader(
-            true, static_cast<std::uint32_t>(intermediate_addr));
-        RawTask convert = make_silu_output_converter(
-            output, intermediate, hout, wout, n, pixels_aligned,
-            bias != nullptr);
+        const std::uint32_t lut_dummy_addr = static_cast<std::uint32_t>(
+            silu_keep ? output_addr : intermediate_addr);
+        RawTask load_le = make_silu_lut_loader(false, lut_dummy_addr, silu_fp16);
+        RawTask load_lo = make_silu_lut_loader(true, lut_dummy_addr, silu_fp16);
+        RawTask convert;
+        if (!silu_fp16) {
+            convert = make_silu_output_converter(
+                output, intermediate, hout, wout, n, pixels_aligned,
+                bias != nullptr, residual);
+        }
         ProgramAccess::retain(program, input);
         ProgramAccess::retain(program, native_weight);
         ProgramAccess::retain(program, output);
-        ProgramAccess::retain(program, intermediate);
+        if (!silu_keep) ProgramAccess::retain(program, intermediate);
         if (bias != nullptr) {
             ProgramAccess::retain(program, *bias);
         }
@@ -793,7 +893,26 @@ void encode_conv_impl(Program& program, const Buffer& input,
         for (RawTask& task : conv_tasks) {
             ProgramAccess::append(program, std::move(task));
         }
-        ProgramAccess::append(program, std::move(convert));
+        if (silu_fp16 && !silu_scaled_keep) {
+            Buffer scale_vector = DeviceAccess::allocate(
+                ProgramAccess::state(program).device,
+                static_cast<std::size_t>(n) * 2u, 0);
+            std::vector<std::uint16_t> scale_host(
+                static_cast<std::size_t>(n), 0x1c00u);
+            scale_vector.write(scale_host.data(), scale_host.size() * 2u);
+            ElementwiseJob restore;
+            restore.input_a = &intermediate;
+            restore.input_b = &scale_vector;
+            restore.output = &output;
+            restore.h = hout;
+            restore.w = wout;
+            restore.c = n;
+            restore.op = ElementwiseOp::Mul;
+            restore.broadcast_b = true;
+            encode_elementwise(program, restore);
+        } else if (!silu_fp16) {
+            ProgramAccess::append(program, std::move(convert));
+        }
     } else {
         ProgramAccess::retain(program, input);
         ProgramAccess::retain(program, native_weight);
@@ -816,6 +935,10 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     }
     const bool pad_cin = job.cin == 8u;
     const bool pad_cout = job.cout == 4u;
+    if (pad_cout && job.residual != nullptr) {
+        throw Error(ErrorCode::Unsupported,
+                    "low-channel padded-output convolution residual add is not supported");
+    }
     const bool recognized =
         (job.cin == 8u || job.cin % 16u == 0) &&
         (job.cout == 4u || job.cout % 8u == 0);
@@ -826,7 +949,8 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
                          job.pad_top, job.pad_bottom, job.pad_left,
                          job.pad_right, job.depthwise, job.bias,
                          job.activation == Activation::SiLU, job.input_layout,
-                         job.compact_c3);
+                         job.compact_c3, job.residual, job.silu_scaled,
+                         job.silu_scaled_keep);
         return;
     }
     if (job.kernel == 0 || job.stride == 0 || job.h == 0 || job.w == 0) {
@@ -930,7 +1054,8 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
                      job.w, cpad, npad, job.kernel, job.stride, job.pad_top,
                      job.pad_bottom, job.pad_left, job.pad_right, false,
                      inner_bias, job.activation == Activation::SiLU,
-                     inner_layout, false);
+                     inner_layout, false, job.residual, job.silu_scaled,
+                     job.silu_scaled_keep);
 
     if (pad_cout) {
         const std::uint32_t plane_bytes =

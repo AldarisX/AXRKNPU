@@ -9,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace rknpu::arch::rk356x {
@@ -104,13 +105,13 @@ Buffer alloc_raw(Program& program, std::uint64_t bytes) {
 
 void emit_same(Program& program, const Buffer& a, const Buffer& b,
                const Buffer& out, std::uint32_t c, std::uint32_t h,
-               ElementwiseOp op) {
+               ElementwiseOp op, std::uint32_t w = 1) {
     ElementwiseJob job;
     job.input_a = &a;
     job.input_b = &b;
     job.output = &out;
     job.h = h;
-    job.w = 1;
+    job.w = w;
     job.c = c;
     job.op = op;
     encode_elementwise(program, job);
@@ -118,13 +119,13 @@ void emit_same(Program& program, const Buffer& a, const Buffer& b,
 
 void emit_broadcast(Program& program, const Buffer& a, const Buffer& channel,
                     const Buffer& out, std::uint32_t c, std::uint32_t h,
-                    ElementwiseOp op) {
+                    ElementwiseOp op, std::uint32_t w = 1) {
     ElementwiseJob job;
     job.input_a = &a;
     job.input_b = &channel;
     job.output = &out;
     job.h = h;
-    job.w = 1;
+    job.w = w;
     job.c = c;
     job.op = op;
     job.broadcast_b = true;
@@ -214,6 +215,23 @@ void emit_compact_channel(Program& program, const Buffer& source,
     ProgramAccess::append(program, std::move(task));
 }
 
+// Split a row length into a 2D [h, w] feature with w <= 32 so reductions can
+// shrink both dimensions at once (9 values per 3x3 sum/pool stage instead of 3).
+std::pair<std::uint32_t, std::uint32_t> reduction_split(std::uint32_t h) {
+    std::uint32_t best_w = 1;
+    std::uint32_t best_max = h;
+    for (std::uint32_t w = 2; w <= 32u && w <= h; ++w) {
+        if (h % w != 0) continue;
+        const std::uint32_t a = h / w;
+        const std::uint32_t m = std::max(a, w);
+        if (m < best_max || (m == best_max && w > best_w)) {
+            best_max = m;
+            best_w = w;
+        }
+    }
+    return {h / best_w, best_w};
+}
+
 }  // namespace
 
 void encode_softmax(Program& program, const SoftmaxJob& job) {
@@ -247,12 +265,9 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
     // All-ones depthwise 3x3 kernel whose only nonzero weights are the centre
     // column. With stride 3 and left/right padding it reduces H by 3 per
     // stage while preserving W=1 and each channel.
-    std::vector<float> weights(static_cast<std::size_t>(c) * 9u, 0.0f);
-    for (std::uint32_t channel = 0; channel < c; ++channel) {
-        for (std::uint32_t ky = 0; ky < 3; ++ky) {
-            weights[(static_cast<std::size_t>(channel) * 3u + ky) * 3u + 1u] = 1.0f;
-        }
-    }
+    // All-ones 3x3 depthwise kernel: each stage sums a 3x3 block, reducing
+    // both dimensions by 3 at once.
+    std::vector<float> weights(static_cast<std::size_t>(c) * 9u, 1.0f);
     const std::vector<std::uint16_t> packed_weights =
         pack_depthwise_weight_fp16(weights, c, 3);
     Buffer weight_buffer = alloc_raw(program, packed_weights.size() * 2u);
@@ -269,33 +284,38 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
         half_vector.write(half.data(), half.size() * 2u);
     }
 
-    // Chained MaxPool over H: 8 rows/stage, zero-bottom padding is neutral for
-    // max because the padding value is -65504.
+    // Reduce the row to a 2D feature [h', w'] (w' <= 32) and shrink both
+    // dimensions by 8 per MaxPool stage. This makes each PPU task work on a
+    // wide cube (a [C,400,1] cube is several times slower than its [C,20,20]
+    // equivalent on this PPU) and needs fewer stages.
+    const auto split = reduction_split(h);
     Buffer max_current = *job.input;
-    std::uint32_t current_h = h;
-    while (current_h > 1) {
-        const std::uint32_t pad_bottom = (8u - current_h % 8u) % 8u;
-        const std::uint32_t next_h =
-            (current_h + pad_bottom - 8u) / 8u + 1u;
-        Buffer next = alloc_feature(program, c, next_h, 1);
+    std::uint32_t mh = split.first, mw = split.second;
+    while (mh > 1 || mw > 1) {
+        const std::uint32_t nh = (mh + 7u) / 8u;
+        const std::uint32_t nw = (mw + 7u) / 8u;
+        const std::uint32_t kh = mh > 1 ? 8u : 1u;
+        const std::uint32_t kw = mw > 1 ? 8u : 1u;
+        Buffer next = alloc_feature(program, c, nh, nw);
         Pool2dJob pool;
         pool.input = &max_current;
         pool.output = &next;
-        pool.h = current_h;
-        pool.w = 1;
+        pool.h = mh;
+        pool.w = mw;
         pool.c = c;
-        pool.kernel_h = 8;
-        pool.kernel_w = 1;
-        pool.stride_h = 8;
-        pool.stride_w = 1;
+        pool.kernel_h = kh;
+        pool.kernel_w = kw;
+        pool.stride_h = kh;
+        pool.stride_w = kw;
         pool.pad_top = 0;
-        pool.pad_bottom = pad_bottom;
+        pool.pad_bottom = mh > 1 ? nh * 8u - mh : 0u;
         pool.pad_left = 0;
-        pool.pad_right = 0;
+        pool.pad_right = mw > 1 ? nw * 8u - mw : 0u;
         pool.mode = PoolMode::Max;
         encode_pool2d(program, pool);
         max_current = next;
-        current_h = next_h;
+        mh = nh;
+        mw = nw;
     }
 
     // Negate the per-channel max on the tiny [C,1,1] feature (fresh zero
@@ -309,56 +329,68 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
     Buffer compact_neg_max = alloc_raw(program, static_cast<std::uint64_t>(c) * 2u);
     emit_compact_channel(program, neg_max_small, compact_neg_max, c);
 
+    // Elementwise and LUT tasks run much faster with a wide W than with
+    // W=1: the DPU walks W-major rows, so a [C,400,1] tensor is ~4x slower
+    // than the identical memory viewed as [C,1,400]. For Feature memory the
+    // H/W split only changes the logical shape, so use H=1, W=H for every
+    // full-tensor stage. The reductions below (which must reduce along H)
+    // keep the original [C,h,1] geometry.
+    const std::uint32_t eh = 1;
+    const std::uint32_t ew = h;
+
     Buffer shifted = alloc_feature(program, c, h, 1);
-    emit_broadcast(program, *job.input, compact_neg_max, shifted, c, h,
-                   ElementwiseOp::Add);
+    emit_broadcast(program, *job.input, compact_neg_max, shifted, c, eh,
+                   ElementwiseOp::Add, ew);
 
-    Buffer shifted_half = alloc_feature(program, c, h, 1);
-    emit_broadcast(program, shifted, half_vector, shifted_half, c, h,
-                   ElementwiseOp::Mul);
-
-    Buffer exp_half = alloc_feature(program, c, h, 1);
-    ActivationJob activation;
-    activation.input = &shifted_half;
-    activation.output = &exp_half;
-    activation.h = h;
-    activation.w = 1;
-    activation.c = c;
-    activation.op = ActivationOp::Exp;
-    encode_activation(program, activation);
+    // A scale of exactly 2 multiplies by 1.0 here (scale * 0.5 in the Exp
+    // pre-scale), so the full-tensor multiply can be skipped. Attention uses
+    // this when Q was already scaled by scale/2.
+    Buffer shifted_half = (job.scale == 2.0f) ? shifted : alloc_feature(program, c, h, 1);
+    if (job.scale != 2.0f) {
+        emit_broadcast(program, shifted, half_vector, shifted_half, c, eh,
+                       ElementwiseOp::Mul, ew);
+    }
 
     Buffer exp = alloc_feature(program, c, h, 1);
-    emit_same(program, exp_half, exp_half, exp, c, h, ElementwiseOp::Mul);
+    ActivationJob activation;
+    activation.input = &shifted_half;
+    activation.output = &exp;
+    activation.h = eh;
+    activation.w = ew;
+    activation.c = c;
+    activation.op = ActivationOp::Exp2;
+    encode_activation(program, activation);
 
-    // Chained depthwise row sums (3 rows/stage, zero padding contributes 0).
+    // Sum the same 2D feature with all-ones 3x3 depthwise convolutions and
+    // stride 3: every stage sums a 3x3 block, reducing both dimensions by 3.
     Buffer sum_current = exp;
-    current_h = h;
-    while (current_h > 1) {
-        const std::uint32_t pad_bottom = (3u - current_h % 3u) % 3u;
-        const std::uint32_t next_h =
-            (current_h + pad_bottom - 3u) / 3u + 1u;
-        Buffer next = alloc_feature(program, c, next_h, 1);
+    std::uint32_t sh = split.first, sw = split.second;
+    while (sh > 1 || sw > 1) {
+        const std::uint32_t nh = (sh + 2u) / 3u;
+        const std::uint32_t nw = (sw + 2u) / 3u;
+        Buffer next = alloc_feature(program, c, nh, nw);
         Conv2dJob conv;
         conv.input = &sum_current;
         conv.weight = &weight_buffer;
         conv.output = &next;
-        conv.h = current_h;
-        conv.w = 1;
+        conv.h = sh;
+        conv.w = sw;
         conv.cin = c;
         conv.cout = c;
         conv.kernel = 3;
         conv.stride = 3;
         conv.pad_top = 0;
-        conv.pad_bottom = pad_bottom;
-        conv.pad_left = 1;
-        conv.pad_right = 1;
+        conv.pad_bottom = nh * 3u - sh;
+        conv.pad_left = 0;
+        conv.pad_right = nw * 3u - sw;
         conv.depthwise = true;
         conv.activation = Activation::None;
         conv.input_layout = FeatureLayout::Aligned;
         conv.compact_c3 = false;
         encode_conv2d(program, conv);
         sum_current = next;
-        current_h = next_h;
+        sh = nh;
+        sw = nw;
     }
 
     Buffer compact_sum = alloc_raw(program, static_cast<std::uint64_t>(c) * 2u);
@@ -366,8 +398,8 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
 
     // Divide by the per-channel sum directly through the broadcast unit instead
     // of materialising a full [C,H] sum tensor first.
-    emit_broadcast(program, exp, compact_sum, *job.output, c, h,
-                   ElementwiseOp::Div);
+    emit_broadcast(program, exp, compact_sum, *job.output, c, eh,
+                   ElementwiseOp::Div, ew);
 }
 
 }  // namespace rknpu::arch::rk356x

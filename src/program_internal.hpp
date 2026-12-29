@@ -33,6 +33,17 @@ struct ProgramState {
     // Job-level submit flags; LUT/fused-graph programs use PC-only (0x1),
     // standalone operator programs use PC+ping-pong (0x5).
     std::uint32_t job_flags = 0x5;
+
+    // Cached submission buffers. The command stream is immutable once built,
+    // so repeated submits of the same Program can reuse it without another
+    // allocation, memset and cache clean. Task descriptors are rewritten on
+    // every submit because the driver may update their status fields.
+    std::uint64_t generation = 0;       // bumped by append/clear
+    std::uint64_t cached_generation = ~std::uint64_t{0};
+    std::size_t cached_command_bytes = 0;
+    std::size_t cached_task_count = 0;
+    Buffer cached_commands;
+    Buffer cached_descriptors;
 };
 
 struct ProgramAccess {
@@ -51,7 +62,9 @@ struct ProgramAccess {
         if (task.body.empty()) {
             throw Error(ErrorCode::InvalidArgument, "a task must contain at least one register command");
         }
-        state(program).tasks.push_back(std::move(task));
+        ProgramState& st = state(program);
+        st.tasks.push_back(std::move(task));
+        st.generation++;
     }
 
     static void retain(Program& program, const Buffer& buffer) {
