@@ -580,6 +580,18 @@ arch::Architecture& architecture_of_device(const std::shared_ptr<detail::DeviceS
 
 }  // namespace
 
+bool Device::supports_scaled_silu() const {
+    return architecture_of_device(state_).supports_scaled_silu();
+}
+
+bool Device::supports_conv2d_add() const {
+    return architecture_of_device(state_).supports_conv2d_add();
+}
+
+bool Device::matmul_b_as_conv_weight_supported(uint32_t k, uint32_t n) const {
+    return architecture_of_device(state_).matmul_b_as_conv_weight_supported(k, n);
+}
+
 std::vector<std::uint16_t> Device::pack_feature_nchw_fp32(
     const std::vector<float>& src, uint32_t c, uint32_t h, uint32_t w,
     FeatureLayout layout) const {
@@ -597,6 +609,11 @@ std::vector<float> Device::unpack_feature_to_nchw_fp32(
 std::vector<std::uint16_t> Device::pack_compact_c3_nchw_fp16(
     const std::vector<float>& src, uint32_t h, uint32_t w) const {
     return architecture_of_device(state_).pack_compact_c3_nchw_fp16(src, h, w);
+}
+
+std::size_t Device::compact_c3_storage_bytes(uint32_t h,
+                                             uint32_t w) const {
+    return architecture_of_device(state_).compact_c3_storage_bytes(h, w);
 }
 
 std::vector<std::uint16_t> Device::pack_conv_weight_c3_fp16(
@@ -621,6 +638,11 @@ std::vector<std::uint16_t> Device::pack_depthwise_weight_fp16(
 std::vector<std::uint16_t> Device::pack_matmul_weight_fp16(
     const std::vector<float>& src, uint32_t k, uint32_t n) const {
     return architecture_of_device(state_).pack_matmul_weight_fp16(src, k, n);
+}
+
+std::size_t Device::matmul_b_storage_bytes(uint32_t n,
+                                           uint32_t k) const {
+    return architecture_of_device(state_).matmul_b_storage_bytes(n, k);
 }
 
 namespace {
@@ -732,14 +754,22 @@ Tensor Device::create_feature_tensor(const Shape& shape) {
     const auto c = static_cast<uint32_t>(dims[0]);
     const auto h = static_cast<uint32_t>(dims[1]);
     const auto w = static_cast<uint32_t>(dims[2]);
-    const std::size_t physical_bytes =
+    const std::size_t logical_bytes =
         architecture.feature_storage_bytes(c, h, w, FeatureLayout::Aligned);
+    // Convolution writes whole channel atoms (16 for dense, 32 for
+    // depthwise), which can run past the logical channel count (for example
+    // depthwise C=80 writes a padded 96-channel tile).  Reserve tail space for
+    // the largest atom while keeping the tensor's logical size unchanged.
+    const std::uint32_t padded_c =
+        c > 0xffffffffu - 31u ? c : ((c + 31u) & ~31u);
+    const std::size_t physical_bytes =
+        architecture.feature_storage_bytes(padded_c, h, w, FeatureLayout::Aligned);
     Buffer buffer = allocate(physical_bytes);
     auto tensor_state = std::make_shared<detail::TensorState>();
     tensor_state->info = TensorInfo{shape, DType::Float16};
     tensor_state->buffer = buffer;
     tensor_state->offset_bytes = 0;
-    tensor_state->byte_size = physical_bytes;
+    tensor_state->byte_size = logical_bytes;
     tensor_state->kind = TensorKind::Feature;
     return Tensor(std::move(tensor_state));
 }
@@ -782,6 +812,42 @@ Tensor Device::create_feature_view(const Buffer& buffer, const Shape& shape,
     tensor_state->byte_size = physical_bytes;
     tensor_state->kind = TensorKind::Feature;
     return Tensor(std::move(tensor_state));
+}
+
+
+Tensor Device::create_feature_channel_view(const Buffer& buffer,
+                                           const Shape& shape,
+                                           uint32_t channel_offset) const {
+    arch::Architecture& architecture = architecture_of_device(state_);
+    const auto& dims = shape.dims();
+    if (dims.size() != 3) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "feature tensor shape must be [C][H][W]");
+    }
+    for (int64_t d : dims) {
+        if (d <= 0 || static_cast<uint64_t>(d) >
+                          std::numeric_limits<uint32_t>::max()) {
+            throw Error(ErrorCode::Unsupported,
+                        "feature dimension is out of range");
+        }
+    }
+    const auto h = static_cast<uint32_t>(dims[1]);
+    const auto w = static_cast<uint32_t>(dims[2]);
+    const std::uint32_t atom = architecture.feature_channel_atom();
+    if (atom == 0) {
+        throw Error(ErrorCode::Unsupported,
+                    "feature channel views are not supported for this SoC");
+    }
+    if (channel_offset % atom != 0) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "feature channel view offset is not aligned to the channel atom");
+    }
+    const std::size_t offset_bytes =
+        channel_offset == 0
+            ? 0
+            : architecture.feature_storage_bytes(channel_offset, h, w,
+                                                 FeatureLayout::Aligned);
+    return create_feature_view(buffer, shape, offset_bytes);
 }
 
 void Device::write_feature(const Tensor& tensor,

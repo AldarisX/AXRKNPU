@@ -4,6 +4,7 @@
 #include "rknpu/capability.hpp"
 #include "rknpu/types.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -50,6 +51,15 @@ struct Conv2dJob {
     bool compact_c3 = false;
 };
 
+// SoC-specific input-channel tiling decision for a dense convolution.
+struct Conv2dChannelPlan {
+    bool required = false;
+    // Input-channel counts of each chunk (in order).  Empty when required is
+    // false; empty with required=true means the shape needs tiling but the
+    // backend cannot produce a valid chunk partition.
+    std::vector<std::uint32_t> chunks;
+};
+
 struct MatMulJob {
     const Buffer* input = nullptr;
     const Buffer* weight = nullptr;
@@ -63,20 +73,21 @@ struct MatMulJob {
     // CBUF data banks assigned to A (1..7). More banks allow a larger A tile
     // per CNA task; 0 keeps the historical 1-bank (32 KiB) configuration.
     std::uint32_t data_banks = 0;
-    // false: A is normal row-major [M,K] FP16; true: A is native
-    // [K/4][M][4] FP16 (equivalent to feature [C=K,H=M,W=1]).
+    // false: A is normal row-major [M,K] FP16; true: A is the backend's
+    // native feature layout for [C=K,H=M,W=1] (RK356x [K/4][M][4], RK3588
+    // [K/8][M][8]).
     bool a_native = false;
     // Native-A storage stride in pixels per channel group. 0 means the
-    // compact development layout stride M; public Feature tensors pass
-    // align4(M) to account for plane padding.
+    // compact development layout stride M; public Feature tensors derive it
+    // from the architecture's storage size (RK356x align4(M), RK3588 M).
     uint32_t a_storage_stride = 0;
-    // The result is always an FP16 Feature [C=N,H=M,W=1]
-    // ([N/4][align4(M)][4]) holding (A*B)^T.
+    // The result is always an FP16 Feature [C=N,H=M,W=1] holding (A*B)^T;
+    // the physical layout is owned by the backend.
 };
 
 // Device-side layout conversion for MatMul B. The source is a contiguous FP16
-// [N,K] matrix (i.e. B^T in normal layout); the destination is the native
-// [N/8][K/16][8][16] B layout.
+// [N,K] matrix (i.e. B^T in normal layout); the destination is the backend's
+// native B layout (RK356x [N/8][K/16][8][16]).
 struct MatMulBPackJob {
     const Buffer* transposed = nullptr;
     const Buffer* native_b = nullptr;
@@ -221,6 +232,11 @@ struct MachineProfile {
     // without these flags reject the cache-sync ioctl used below.
     uint32_t mem_alloc_flags = 0x403;
     uint32_t mem_core_mask = 1;
+    // Some vendor drivers (RK3588) require the submit's task range to be
+    // routed explicitly through subcore_task[] even for a single-core job.
+    // Zero keeps the legacy implicit range used by RK3566. RK3588 fills all
+    // five slots: one/two cores read slots 0..1, three cores read slots 2..4.
+    uint32_t subcore_task_slots = 0;
 };
 
 // Command-chain parameters that vary by NPU generation. Register/operator
@@ -263,6 +279,25 @@ public:
     virtual void encode_feature_transpose(Program& program,
                                           const FeatureTransposeJob& job) = 0;
 
+    // The plan only reads the geometry fields of the job (buffer pointers may
+    // be null).  It lets the public host-weight conv API keep SoC-specific
+    // channel tiling inside the architecture backend.
+    virtual Conv2dChannelPlan conv2d_channel_plan(const Conv2dJob& job) const = 0;
+    // Optional SoC capabilities used by graph frontends to select fused
+    // paths without hard-coding SoC names.
+    virtual bool supports_scaled_silu() const { return false; }
+    virtual bool supports_conv2d_add() const { return false; }
+    // True when the native MatMul B layout for [N][K] is also a valid 1x1
+    // dense convolution weight layout (so the B buffer can be reused as conv
+    // weights without repacking).
+    virtual bool matmul_b_as_conv_weight_supported(std::uint32_t k,
+                                                   std::uint32_t n) const {
+        (void)k;
+        (void)n;
+        return false;
+    }
+    virtual std::uint32_t feature_channel_atom() const { return 0; }
+
     // Host-side layout codecs. The public Device helpers dispatch here so
     // SoC-specific plane atoms and weight permutations stay in the backend.
     virtual std::vector<std::uint16_t> pack_feature_nchw_fp32(
@@ -287,6 +322,15 @@ public:
     // requested plane layout. Used by Device::create_feature_tensor.
     virtual std::size_t feature_storage_bytes(
         uint32_t c, uint32_t h, uint32_t w, FeatureLayout layout) const = 0;
+
+    // Byte size of the packed compact C=3 input buffer.
+    virtual std::size_t compact_c3_storage_bytes(
+        uint32_t h, uint32_t w) const = 0;
+
+    // Byte size of the destination buffer for pack_matmul_b_transposed with
+    // source layout [N][K].
+    virtual std::size_t matmul_b_storage_bytes(
+        uint32_t n, uint32_t k) const = 0;
 };
 
 std::unique_ptr<Architecture> make_architecture(Soc soc);

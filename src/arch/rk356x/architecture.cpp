@@ -77,6 +77,48 @@ public:
         rk356x::encode_feature_transpose(program, job);
     }
 
+    bool supports_scaled_silu() const override { return true; }
+    bool supports_conv2d_add() const override { return true; }
+    bool matmul_b_as_conv_weight_supported(std::uint32_t k,
+                                           std::uint32_t n) const override {
+        return k != 0 && n != 0 && k % 16u == 0 && n % 8u == 0;
+    }
+    std::uint32_t feature_channel_atom() const override { return 4u; }
+
+    Conv2dChannelPlan conv2d_channel_plan(
+        const Conv2dJob& job) const override {
+        Conv2dChannelPlan plan;
+        if (job.depthwise || job.compact_c3 || job.cin < 32u ||
+            job.cin % 16u != 0 || job.w == 0) {
+            return plan;
+        }
+        const std::int64_t limit =
+            static_cast<std::int64_t>(job.w) *
+            (static_cast<std::int64_t>(job.cin / 16u) - 1);
+        if (limit <= 2047) return plan;
+        plan.required = true;
+        if (job.cout % 16u != 0) return plan;  // required but unsupported
+        const std::uint32_t max_groups =
+            1u + 2047u / job.w;
+        if (max_groups == 0) return plan;
+        const std::uint32_t total_groups = job.cin / 16u;
+        const std::uint32_t nchunks =
+            (total_groups + max_groups - 1u) / max_groups;
+        if (nchunks < 2u) return plan;
+        const std::uint32_t base_groups = total_groups / nchunks;
+        const std::uint32_t rem_groups = total_groups % nchunks;
+        for (std::uint32_t i = 0; i < nchunks; ++i) {
+            const std::uint32_t groups =
+                base_groups + (i < rem_groups ? 1u : 0u);
+            if (groups == 0 || groups > max_groups) {
+                plan.chunks.clear();
+                return plan;
+            }
+            plan.chunks.push_back(groups * 16u);
+        }
+        return plan;
+    }
+
     std::vector<std::uint16_t> pack_feature_nchw_fp32(
         const std::vector<float>& src, uint32_t c, uint32_t h, uint32_t w,
         FeatureLayout layout) const override {
@@ -112,6 +154,14 @@ public:
         uint32_t c, uint32_t h, uint32_t w,
         FeatureLayout layout) const override {
         return rk356x::feature_storage_bytes(c, h, w, layout);
+    }
+    std::size_t compact_c3_storage_bytes(
+        uint32_t h, uint32_t w) const override {
+        return rk356x::compact_c3_storage_bytes(h, w);
+    }
+    std::size_t matmul_b_storage_bytes(
+        uint32_t n, uint32_t k) const override {
+        return rk356x::matmul_b_storage_bytes(n, k);
     }
 
 private:

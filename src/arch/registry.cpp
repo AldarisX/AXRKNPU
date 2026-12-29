@@ -79,6 +79,10 @@ public:
                     "feature transpose is not implemented for this SoC");
     }
 
+    Conv2dChannelPlan conv2d_channel_plan(const Conv2dJob&) const override {
+        return Conv2dChannelPlan{};
+    }
+
     std::vector<std::uint16_t> pack_feature_nchw_fp32(
         const std::vector<float>&, uint32_t, uint32_t, uint32_t,
         FeatureLayout) const override {
@@ -121,6 +125,14 @@ public:
         uint32_t, uint32_t, uint32_t, FeatureLayout) const override {
         throw Error(ErrorCode::Unsupported,
                     "feature storage sizing is not implemented for this SoC");
+    }
+    std::size_t compact_c3_storage_bytes(uint32_t, uint32_t) const override {
+        throw Error(ErrorCode::Unsupported,
+                    "compact C3 storage sizing is not implemented for this SoC");
+    }
+    std::size_t matmul_b_storage_bytes(uint32_t, uint32_t) const override {
+        throw Error(ErrorCode::Unsupported,
+                    "MatMul B storage sizing is not implemented for this SoC");
     }
 
 private:

@@ -19,6 +19,11 @@ struct RawTask {
     std::uint32_t int_mask = 0x300;
     std::uint32_t int_clear = 0x1ffff;
     std::uint32_t op_enable = 0x0f;
+    // Non-zero when the task belongs to a group of mutually independent
+    // tasks (for example the M tiles of one MatMul on RK3588). A parallel
+    // group may be spread over several NPU cores; every other task stays on
+    // the serial core-0 chain. Groups are separated by submission barriers.
+    std::uint32_t parallel_group = 0;
     // Set by a backend for a task that leaves the core needing a reset after
     // a successful synchronous submission. The RK3566 PPU is the current
     // example: a job ending in a PPU task wedges the next job unless the core
@@ -38,12 +43,22 @@ struct ProgramState {
     // so repeated submits of the same Program can reuse it without another
     // allocation, memset and cache clean. Task descriptors are rewritten on
     // every submit because the driver may update their status fields.
-    std::uint64_t generation = 0;       // bumped by append/clear
+    std::uint64_t generation = 0;       // bumped by append/clear/core-limit
     std::uint64_t cached_generation = ~std::uint64_t{0};
-    std::size_t cached_command_bytes = 0;
-    std::size_t cached_task_count = 0;
-    Buffer cached_commands;
-    Buffer cached_descriptors;
+    struct CachedSlice {
+        Buffer commands;
+        Buffer descriptors;
+        std::size_t command_bytes = 0;
+        std::size_t task_count = 0;
+    };
+    std::vector<CachedSlice> cached_slices;
+
+    // Group id currently assigned by ProgramAccess::append to parallel tasks.
+    std::uint32_t active_parallel_group = 0;
+    std::uint32_t next_parallel_group = 0;
+    // Upper bound on NPU cores used for parallel groups; 0 means the
+    // architecture's core count. Setting 1 disables multi-core dispatch.
+    std::uint32_t core_limit = 0;
 };
 
 struct ProgramAccess {
@@ -62,9 +77,12 @@ struct ProgramAccess {
         if (task.body.empty()) {
             throw Error(ErrorCode::InvalidArgument, "a task must contain at least one register command");
         }
-        ProgramState& st = state(program);
-        st.tasks.push_back(std::move(task));
-        st.generation++;
+        ProgramState& program_state = state(program);
+        if (task.parallel_group == 0) {
+            task.parallel_group = program_state.active_parallel_group;
+        }
+        program_state.tasks.push_back(std::move(task));
+        program_state.generation++;
     }
 
     static void retain(Program& program, const Buffer& buffer) {
@@ -72,6 +90,42 @@ struct ProgramAccess {
             state(program).retained.push_back(buffer);
         }
     }
+
+    // Mark every task appended until the matching end_parallel() as a member
+    // of one independent group. The caller must guarantee the tasks write
+    // disjoint data and do not read each other's output.
+    static std::uint32_t begin_parallel(Program& program) {
+        ProgramState& program_state = state(program);
+        const std::uint32_t id = ++program_state.next_parallel_group;
+        if (id == 0) {
+            throw Error(ErrorCode::InvalidState,
+                        "parallel task group id wrapped around");
+        }
+        program_state.active_parallel_group = id;
+        return id;
+    }
+
+    static void end_parallel(Program& program) {
+        state(program).active_parallel_group = 0;
+    }
+};
+
+// RAII helper used by an operator encoder to enclose its independent tasks.
+class ParallelScope {
+public:
+    explicit ParallelScope(Program& program) : program_(&program) {
+        ProgramAccess::begin_parallel(program);
+    }
+    ~ParallelScope() {
+        if (program_ != nullptr) {
+            ProgramAccess::end_parallel(*program_);
+        }
+    }
+    ParallelScope(const ParallelScope&) = delete;
+    ParallelScope& operator=(const ParallelScope&) = delete;
+
+private:
+    Program* program_ = nullptr;
 };
 
 }  // namespace rknpu::detail

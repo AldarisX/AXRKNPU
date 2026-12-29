@@ -84,6 +84,13 @@ public:
     bool empty() const noexcept;
     void clear();
     void submit();
+    // Upper bound on the NPU cores a parallel task group may use (RK3588 has
+    // three). 0 restores the hardware default; 1 disables multi-core
+    // dispatch and keeps every task on the serial core-0 chain. Groups of
+    // mutually independent tasks (currently the RK3588 MatMul M tiles) may
+    // be spread over several cores; each group is separated from dependent
+    // work by a synchronous submission barrier, so results stay ordered.
+    void set_core_limit(uint32_t cores);
 
     // Feature operators. Shapes are inferred from the tensors; unsupported
     // geometry is rejected by the backend before any task is emitted.
@@ -101,6 +108,19 @@ public:
     void conv2d_add(const Tensor& input, const Buffer& native_weight,
                     const Buffer& bias, const Tensor& residual,
                     const Tensor& output, const Conv2dAttrs& attrs);
+    // Host-weight convenience: dense weight is FP32 [N][C][K][K] and
+    // depthwise weight is FP32 [C][1][K][K] (flattened); bias is FP32 [N] or
+    // empty for no bias.  The library packs the weights for the active SoC,
+    // applies SoC-specific input-channel tiling internally when required, and
+    // applies fused SiLU after the final partial sum. The *_add variant also
+    // adds a same-shape FP16 residual to the final output. Compact C=3 input
+    // uses conv2d_compact_c3 instead.
+    void conv2d(const Tensor& input, const std::vector<float>& weight_nchw,
+                const std::vector<float>& bias, const Tensor& output,
+                const Conv2dAttrs& attrs);
+    void conv2d_add(const Tensor& input, const std::vector<float>& weight_nchw,
+                    const std::vector<float>& bias, const Tensor& residual,
+                    const Tensor& output, const Conv2dAttrs& attrs);
     void max_pool2d(const Tensor& input, const Tensor& output,
                     const MaxPool2dAttrs& attrs);
     void upsample2x(const Tensor& input, const Tensor& output);
@@ -115,10 +135,12 @@ public:
     void binary_broadcast(BinaryOp op, const Tensor& a,
                           const Tensor& channel_vector, const Tensor& output);
     // Row-wise FP16 softmax over H for each channel of a [C][H][1] Feature
-    // tensor. Requires W == 1, C % 16 == 0 and H <= 1022. The implementation
-    // is pure NPU: chained PPU MaxPool, DPU EW, LUT Exp and depthwise-conv
-    // row-sum reductions. `scale` (> 0) computes softmax(scale * input) by
-    // folding the factor into the Exp pre-scale; the default is 1.
+    // tensor. Requires W == 1, C % 16 == 0 and H <= 1022 (RK3588 additionally
+    // requires H % 4 == 0). The implementation is pure NPU: chained PPU
+    // MaxPool, DPU EW (including per-channel broadcast), LUT Exp and
+    // depthwise-conv row-sum reductions. `scale` (> 0) computes
+    // softmax(scale * input) by folding the factor into the Exp pre-scale;
+    // the default is 1.
     void softmax(const Tensor& input, const Tensor& output, float scale = 1.0f);
     // Multiply a Feature by a scalar. The scalar is converted to FP16 and
     // applied through the per-channel broadcast Mul path, so C%16==0 is
@@ -134,8 +156,9 @@ public:
     void relu(const Tensor& input, const Tensor& output);
 
     // Device-side B packing: convert a contiguous FP16 [N,K] matrix (B^T in
-    // normal row-major layout) to the backend native MatMul B layout
-    // [N/8][K/16][8][16]. Uses DPU strided copies; it is a layout conversion.
+    // normal row-major layout) to the backend native MatMul B layout. RK356x
+    // uses [N/8][K/16][8][16]; RK3588 uses [align32(N)/16][align32(K)/32][16][32]
+    // with zero-padded K tails. Uses DPU copies; it is a layout conversion.
     void pack_matmul_b_transposed(const Tensor& transposed,
                                   const Buffer& native_b);
 
@@ -149,18 +172,25 @@ public:
 
     // Logical transpose of a Feature: input [C][H][W] (T=H*W) ->
     // output [T][C][1], output[t][c] = input[c][h][w] for t=h*W+w.
-    // Requires C%4==0, T%4==0 and bounded block count (C/4)*(T/4)<=16384.
+    // RK356x requires C%4==0, T%4==0 and bounded block count
+    // (C/4)*(T/4)<=16384; RK3588 requires C%16==0, T%8==0 and C<=1024.
     void transpose_feature(const Tensor& input, const Tensor& output);
 
-    // FP16 matrix products. B is the native [N/8][K/16][8][16] buffer from
-    // pack_matmul_weight_fp16 / pack_matmul_b_transposed. Both overloads write
-    // an FP16 Feature [C=N][H=M][W=1] whose logical element output[n][m] is
-    // (A*B)[m][n] (the feature layout holds the transpose). There is no FP32
-    // matrix output path.
+    // FP16 matrix products. B is the backend's native buffer from
+    // pack_matmul_weight_fp16 / pack_matmul_b_transposed (RK356x:
+    // [N/8][K/16][8][16]; RK3588: [align32(N)/16][align32(K)/32][16][32]).
+    // Both overloads write an FP16 Feature [C=N][H=M][W=1] whose logical
+    // element output[n][m] is (A*B)[m][n] (the feature layout holds the
+    // transpose). There is no FP32 matrix output path.
     //   matmul_normal_a: A is a contiguous FP16 [M][K] tensor (normal layout).
-    //   matmul_native_a: A is a Feature [C=K][H=M][W=1]; hardware reads the
-    //                    A-native [K/4][align4(M)][4] layout, i.e. A[m][k] =
-    //                    A_feature[k][m].
+    //   matmul_native_a: A is a Feature [C=K][H=M][W=1]; the backend reads
+    //                    that feature's native layout (RK356x:
+    //                    [K/4][align4(M)][4], RK3588: [K/8][M][8]), with
+    //                    A[m][k] = A_feature[k][m]. RK3588 native A supports
+    //                    K%16 (zero-padded to 32 by the packed weight) and
+    //                    N%8 (the extra output channels use the feature's
+    //                    32-channel tail allocation); normal A still needs
+    //                    K%32 because its rows are not repacked.
     void matmul_normal_a(const Tensor& a, const Buffer& native_b,
                          const Tensor& output);
     void matmul_native_a(const Tensor& a, const Buffer& native_b,

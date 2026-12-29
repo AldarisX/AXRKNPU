@@ -19,6 +19,17 @@ add_library(rknpu STATIC
     src/arch/rk356x/elementwise.cpp
     src/arch/rk356x/host_layout.cpp
     src/arch/rk3588/architecture.cpp
+    src/arch/rk3588/layout.cpp
+    src/arch/rk3588/layout_transform.cpp
+    src/arch/rk3588/softmax.cpp
+    src/arch/rk3588/matmul.cpp
+    src/arch/rk3588/matmul_regs.cpp
+    src/arch/rk3588/elementwise.cpp
+    src/arch/rk3588/copy.cpp
+    src/arch/rk3588/activation.cpp
+    src/arch/rk3588/conv.cpp
+    src/arch/rk3588/pool.cpp
+    src/arch/rk3588/upsample.cpp
     src/device.cpp
     src/ops/fp16_conv.cpp
     src/ops/fp16_matmul.cpp

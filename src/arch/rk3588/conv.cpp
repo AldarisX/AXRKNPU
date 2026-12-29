@@ -1,0 +1,838 @@
+#include "arch/rk3588/encoders.hpp"
+
+#include "arch/rk3588/activation_tables.hpp"
+#include "access.hpp"
+#include "program_internal.hpp"
+#include "registers.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace rknpu::arch::rk3588 {
+
+using namespace rknpu::detail;
+
+namespace {
+
+constexpr std::uint64_t kAddressLimit = std::uint64_t{1} << 32;
+constexpr std::uint32_t kCbufBanks = 12u;
+constexpr std::uint32_t kCbufBankBytes = 32768u;
+constexpr std::uint32_t kMaxCubeField = 8191u;  // encoded as dimension - 1
+
+std::uint32_t align8(std::uint32_t value) {
+    return (value + 7u) & ~7u;
+}
+
+std::uint32_t ceil_div(std::uint64_t value, std::uint32_t divisor) {
+    return static_cast<std::uint32_t>((value + divisor - 1u) / divisor);
+}
+
+std::uint64_t checked_addr(const Buffer& buffer, const char* what) {
+    if (!buffer.valid()) {
+        throw Error(ErrorCode::InvalidState,
+                    std::string("RK3588 ") + what + " buffer is not valid");
+    }
+    const std::uint64_t address = BufferAccess::dma_address(buffer);
+    if (address == 0 || address >= kAddressLimit) {
+        throw Error(ErrorCode::Unsupported,
+                    std::string("RK3588 ") + what +
+                        " buffer is outside the 32-bit command window");
+    }
+    return address;
+}
+
+void require_region(std::uint64_t address, std::uint64_t bytes,
+                    const char* what) {
+    if (bytes > kAddressLimit || address > kAddressLimit - bytes) {
+        throw Error(ErrorCode::Unsupported,
+                    std::string("RK3588 ") + what +
+                        " exceeds the 32-bit command window");
+    }
+}
+
+struct Band {
+    std::uint32_t in_start = 0;
+    std::uint32_t in_rows = 0;
+    std::uint32_t out_start = 0;
+    std::uint32_t out_rows = 0;
+    std::uint32_t pad_top = 0;
+    std::uint32_t pad_bottom = 0;
+};
+
+struct BandPlan {
+    std::vector<Band> bands;
+    std::uint32_t cap_rows = 0;
+    std::uint32_t cap_pixels = 0;  // c3 only
+};
+
+BandPlan plan_bands(const Conv2dJob& job, std::uint32_t hout,
+                    std::uint32_t weight_req, bool compact_c3,
+                    bool depthwise, std::uint32_t effective_c) {
+    // Dense tasks stream weights per 16-channel output atom; the CBUF must
+    // hold at least that atom's full C*K*K weight block.  Depthwise atoms
+    // are 32 channels and fit in one bank for supported kernels.
+    const std::uint32_t data_max = kCbufBanks - weight_req;
+    if (data_max < 1) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 convolution weights occupy the whole CBUF");
+    }
+    BandPlan plan;
+    if (compact_c3) {
+        plan.cap_pixels = static_cast<std::uint32_t>(
+            (static_cast<std::uint64_t>(data_max) * kCbufBankBytes) / 32u);
+        const std::uint32_t walign = align8(job.w);
+        plan.cap_rows = plan.cap_pixels / walign;
+    } else {
+        const std::uint64_t row_bytes =
+            static_cast<std::uint64_t>(job.w) * effective_c * 2u;
+        plan.cap_rows = static_cast<std::uint32_t>(
+            (static_cast<std::uint64_t>(data_max) * kCbufBankBytes) /
+            row_bytes);
+    }
+    if (plan.cap_rows == 0) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 convolution input row does not fit a CBUF bank");
+    }
+    std::uint32_t out_start = 0;
+    while (out_start < hout) {
+        const std::int64_t start_signed =
+            static_cast<std::int64_t>(out_start) * job.stride -
+            static_cast<std::int64_t>(job.pad_top);
+        const std::uint32_t in_start =
+            start_signed > 0 ? static_cast<std::uint32_t>(start_signed) : 0u;
+        if (in_start >= job.h) {
+            throw Error(ErrorCode::Unsupported,
+                        "RK3588 convolution band start exceeds the input");
+        }
+        const std::uint32_t remaining = job.h - in_start;
+        const std::uint32_t in_rows = std::min(remaining, plan.cap_rows);
+        if (in_rows == 0) {
+            throw Error(ErrorCode::Unsupported,
+                        "RK3588 convolution band has no input rows");
+        }
+        const bool last = in_rows == remaining;
+        const std::uint32_t pad_top_band =
+            in_start == 0 ? job.pad_top : 0u;
+        const std::uint32_t pad_bottom_band =
+            last ? job.pad_bottom : 0u;
+        const std::uint64_t span =
+            static_cast<std::uint64_t>(in_rows) + pad_top_band +
+            pad_bottom_band;
+        if (span < job.kernel) {
+            throw Error(ErrorCode::Unsupported,
+                        "RK3588 convolution kernel is larger than a band");
+        }
+        std::uint32_t out_rows = static_cast<std::uint32_t>(
+            (span - job.kernel) / job.stride + 1u);
+        if (out_rows == 0) {
+            throw Error(ErrorCode::Unsupported,
+                        "RK3588 convolution band produces no output rows");
+        }
+        if (out_start + out_rows > hout) {
+            out_rows = hout - out_start;
+        }
+        Band band;
+        band.in_start = in_start;
+        band.in_rows = in_rows;
+        band.out_start = out_start;
+        band.out_rows = out_rows;
+        band.pad_top = pad_top_band;
+        band.pad_bottom = pad_bottom_band;
+        plan.bands.push_back(band);
+        out_start += out_rows;
+    }
+    return plan;
+}
+
+std::uint32_t grains_for(const Conv2dJob& job, const BandPlan& plan,
+                         const Band& band, bool compact_c3,
+                         std::uint32_t band_count, std::uint32_t c_task) {
+    const std::uint32_t stride_adj =
+        (job.stride > 1u && band.pad_top == 0) ? (job.stride - 1u) : 0u;
+    std::uint32_t grains = 0;
+    if (compact_c3) {
+        const std::uint64_t raw =
+            static_cast<std::uint64_t>(band.in_rows) + job.kernel +
+            band.pad_top;
+        if (band_count == 1) {
+            grains = static_cast<std::uint32_t>(raw);
+        } else {
+            std::uint64_t value = std::min<std::uint64_t>(
+                raw, std::min<std::uint64_t>(plan.cap_rows,
+                                             job.h - band.in_start));
+            grains = static_cast<std::uint32_t>(value);
+        }
+        grains = grains > stride_adj ? grains - stride_adj : grains;
+    } else {
+        // Depthwise tasks use a 32-channel atomic even for a smaller tail
+        // tile, so its grain accounting is based on the 32-channel row size.
+        const std::uint32_t c_for_grain =
+            job.depthwise ? std::min(c_task, 32u) : c_task;
+        const std::uint32_t entries =
+            ceil_div(static_cast<std::uint64_t>(job.w) * c_for_grain, 32u);
+        // Conservative grain limit: never below the vendor values observed
+        // in captures for dense or depthwise shapes.
+        const std::uint32_t limit = std::max<std::uint32_t>(
+            8u, (1024u + entries - 1u) / entries + 2u);
+        const std::uint32_t base = std::min(band.in_rows, limit);
+        grains = base + job.kernel + band.pad_top;
+        grains = grains > stride_adj ? grains - stride_adj : grains;
+    }
+    if (grains == 0 || grains > 1023u) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 convolution feature grain count is out of range");
+    }
+    return grains;
+}
+
+void append_full_register(std::vector<std::uint64_t>& body,
+                          std::uint64_t target, std::uint32_t reg,
+                          std::uint32_t value) {
+    body.push_back(encode_register(target, reg, value));
+}
+
+void build_conv_task(Program& program, const Conv2dJob& job,
+                     const Band& band, std::uint32_t weight_banks,
+                     std::uint32_t data_banks, std::uint64_t input_addr,
+                     std::uint64_t weight_addr, std::uint64_t output_addr,
+                     std::uint64_t bias_addr, bool has_bias, bool silu,
+                     bool depthwise, bool compact_c3, std::uint32_t hout,
+                     std::uint32_t wout, std::uint32_t grains,
+                     std::uint32_t entries, std::uint32_t cin_task,
+                     std::uint32_t cout_task) {
+    const std::uint32_t taps = job.kernel * job.kernel;
+    const std::uint32_t cin_pad = compact_c3 ? 8u : cin_task;
+    const std::uint32_t cin_logical = compact_c3 ? 3u : cin_task;
+    const std::uint32_t weight_bytes_task =
+        compact_c3
+            ? job.cout * 8u * taps * 2u
+            : (depthwise ? cout_task * taps * 2u
+                         : job.cout * job.cin * taps * 2u);
+    const std::uint32_t cbuf = (weight_banks << 4) | data_banks;
+    const std::uint32_t mode =
+        depthwise ? 0x123u : (compact_c3 ? 0x6000a120u : 0x120u);
+    const std::uint32_t dma_con1 = compact_c3 ? job.w : 4u * job.w;
+    const std::uint32_t dma_con2 =
+        compact_c3 ? job.w * (job.h - 1u) : job.w * (job.h - 4u);
+    const std::uint32_t full_plane_stride = hout * wout * 16u;
+    const std::uint32_t surfaces =
+        (depthwise ? 4u : 2u) * (silu ? 2u : 1u);
+    const std::uint32_t surface_add = surfaces * full_plane_stride;
+    const std::uint32_t dpdu_cfg =
+        depthwise ? (silu ? 0x7feu : 0x36eu)
+                  : (silu ? 0x36eu : 0x126u);
+    // Dense conv atomic width is 16 channels; depthwise uses 32-channel
+    // atoms (its task fields align the output tile up to 32).
+    const std::uint32_t atom = depthwise ? 32u : 16u;
+    const std::uint32_t aligned_n =
+        ((cout_task + atom - 1u) / atom) * atom;
+
+    std::vector<std::uint64_t> body;
+    body.reserve(has_bias ? 126u : 108u);
+    auto cna = [&](std::uint32_t reg, std::uint32_t value) {
+        append_full_register(body, kTargetCna, reg, value);
+    };
+    auto core = [&](std::uint32_t reg, std::uint32_t value) {
+        append_full_register(body, kTargetCore, reg, value);
+    };
+    auto dpu = [&](std::uint32_t reg, std::uint32_t value) {
+        append_full_register(body, kTargetDpu, reg, value);
+    };
+    auto rdma = [&](std::uint32_t reg, std::uint32_t value) {
+        append_full_register(body, kTargetDpuRdma, reg, value);
+    };
+
+    cna(0x1040, cbuf);
+    cna(0x1104, 0u);
+    cna(0x1100, 0u);
+    cna(0x100c, mode);
+    dpu(0x4004, silu ? 0x30u : 0xeu);
+    if (has_bias) rdma(0x5004, silu ? 0x30u : 0xeu);
+    cna(0x100c, mode);
+    cna(0x1010, grains << 4);
+    cna(0x1014, (job.stride << 3) | job.stride);
+    cna(0x1020, (job.w << 16) | band.in_rows);
+    cna(0x1024, (((cin_logical - 1u) & 0x3fu) << 16) | cin_pad);
+    cna(0x1028, wout);
+    cna(0x102c, wout * band.out_rows);
+    cna(0x1030, weight_bytes_task);
+    cna(0x1034, cin_pad * taps * 2u);
+    cna(0x1038, (job.kernel << 24) | (job.kernel << 16) |
+                    (depthwise ? 1u : job.cout));
+    cna(0x1040, cbuf);
+    cna(0x1044, entries);
+    cna(0x104c, 0xbu);
+    cna(0x1050, 0x10000u);
+    cna(0x1054, 0x10000u);
+    cna(0x1058, 0x10000u);
+    cna(0x105c, 0x10000u);
+    cna(0x1060, 0u);
+    cna(0x1064, 0u);
+    cna(0x1068, (job.pad_left << 4) | band.pad_top);
+    cna(0x1070, static_cast<std::uint32_t>(input_addr));
+    cna(0x1074, 0u);
+    cna(0x1078, 0x000f000fu);
+    cna(0x107c, dma_con1);
+    cna(0x1080, dma_con2);
+    cna(0x1084, (job.w << 16) | band.in_rows);
+    cna(0x1088, cin_pad);
+    cna(0x1100, 0u);
+    cna(0x1104, 0u);
+    cna(0x1110, static_cast<std::uint32_t>(weight_addr));
+    for (std::uint32_t reg = 0x1140; reg <= 0x1184; reg += 4u) {
+        cna(reg, 0u);
+    }
+    core(0x3010, depthwise ? 0x202u : 0x200u);
+    core(0x3014, ((band.out_rows - 1u) << 16) | (wout - 1u));
+    core(0x3018, aligned_n - 1u);
+    core(0x301c, 0u);
+    core(0x3030, 0u);
+
+    dpu(0x400c, depthwise ? 0x1fcu : 0x1e4u);
+    dpu(0x4010, silu ? 0xa8000002u : 0x48000002u);
+    dpu(0x4014, 0u);
+    dpu(0x4020, static_cast<std::uint32_t>(output_addr));
+    dpu(0x4024, full_plane_stride);
+    dpu(0x4030, wout - 1u);
+    dpu(0x4034, band.out_rows - 1u);
+    dpu(0x4038, 0u);
+    dpu(0x403c, ((cout_task - 1u) << 16) | (aligned_n - 1u));
+    dpu(0x4040, has_bias ? 0x20150u : 0x53u);
+    dpu(0x4044, 0u);
+    dpu(0x4048, 0u);
+    dpu(0x404c, 0u);
+    dpu(0x4050, dpdu_cfg);
+    dpu(0x4054, 0u);
+    dpu(0x4058, aligned_n - 1u);
+    dpu(0x405c, ((band.out_rows - 1u) << 16) | (wout - 1u));
+    dpu(0x4060, silu ? 0x20040u : 0x53u);
+    dpu(0x4064, silu ? 0x80000000u : 0u);
+    dpu(0x4068, silu ? 0x69840000u : 0u);
+    dpu(0x406c, 0u);
+    dpu(0x4070, silu ? 0x302u : 0x383u);
+    dpu(0x4074, 0u);
+    dpu(0x4078, 1u);
+    dpu(0x407c, 0u);
+    dpu(0x4080, 0u);
+    dpu(0x4084, 0x10001u);
+    dpu(0x4088, 0u);
+    for (std::uint32_t reg = 0x4090; reg <= 0x40acu; reg += 4u) {
+        dpu(reg, 0u);
+    }
+    dpu(0x40c0, surface_add);
+    dpu(0x40c4, 0u);
+    for (std::uint32_t reg = 0x4100; reg <= 0x412cu; reg += 4u) {
+        std::uint32_t value = 0u;
+        if (silu) {
+            if (reg == 0x4108) value = 0x68u;
+            else if (reg == 0x410c) value = 0x50500u;
+            else if (reg == 0x4110) value = 0xffffc000u;
+            else if (reg == 0x411c) value = 0x4000u;
+            else if (reg == 0x4128) value = 0x40320000u;
+            else if (reg == 0x412c) value = 0x1a0u;
+        }
+        dpu(reg, value);
+    }
+    if (has_bias) {
+        rdma(0x500c, wout - 1u);
+        rdma(0x5010, band.out_rows - 1u);
+        rdma(0x5014, aligned_n - 1u);
+        rdma(0x5018, 0u);
+        rdma(0x501c, 2u);
+        rdma(0x5020, static_cast<std::uint32_t>(bias_addr));
+        rdma(0x5028, 0u);
+        rdma(0x502c, 0u);
+        rdma(0x5034, 1u);
+        rdma(0x5038, 0u);
+        rdma(0x5040, 0u);
+        rdma(0x5044, depthwise ? 0x17856u : 0x17850u);
+        rdma(0x5048, 0u);
+        rdma(0x504c, 0u);
+        rdma(0x5064, 0u);
+        rdma(0x5068, 0x01010101u);
+        rdma(0x506c, 0u);
+    }
+
+    RawTask task;
+    task.body = std::move(body);
+    task.op_idx = 1u;
+    task.enable_mask = has_bias ? 0x1du : 0x0du;
+    task.int_mask = 0x300u;
+    task.int_clear = 0x1ffffu;
+    task.op_enable = task.enable_mask;
+    ProgramAccess::append(program, std::move(task));
+}
+
+}  // namespace
+
+void encode_conv2d(Program& program, const Conv2dJob& job) {
+    if (job.input == nullptr || job.weight == nullptr ||
+        job.output == nullptr) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "RK3588 convolution buffers are required");
+    }
+    if (job.h == 0 || job.w == 0 || job.cin == 0 || job.cout == 0 ||
+        job.kernel == 0 || job.stride == 0) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "RK3588 convolution geometry must be non-zero");
+    }
+    if (job.kernel > 7u || job.stride > 15u) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 convolution kernel/stride is out of range");
+    }
+    if (job.pad_top > 15u || job.pad_left > 15u) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 convolution padding exceeds its 4-bit field");
+    }
+    if (job.residual != nullptr) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 fused conv residual Add is not implemented");
+    }
+    if (job.silu_scaled || job.silu_scaled_keep) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 scaled SiLU is not implemented");
+    }
+    if (job.depthwise && job.cin != job.cout) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "RK3588 depthwise convolution requires cin == cout");
+    }
+    if (job.compact_c3 && (job.cin != 3u || job.depthwise)) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "RK3588 compact C3 convolution requires cin==3 and dense mode");
+    }
+    const bool compact_c3 = job.compact_c3;
+    const bool depthwise = job.depthwise;
+    if (compact_c3) {
+        if (job.cout % 8u != 0) {
+            throw Error(ErrorCode::Unsupported,
+                        "RK3588 compact C3 requires cout % 8 == 0");
+        }
+        if (job.w % 8u != 0) {
+            throw Error(ErrorCode::Unsupported,
+                        "RK3588 compact C3 requires W % 8 == 0");
+        }
+    } else {
+        if (job.cin % 8u != 0) {
+            throw Error(ErrorCode::Unsupported,
+                        "RK3588 convolution requires cin % 8 == 0");
+        }
+        if (job.cout % 4u != 0) {
+            throw Error(ErrorCode::Unsupported,
+                        "RK3588 convolution requires cout % 4 == 0");
+        }
+    }
+    if (!compact_c3 && !depthwise && job.cin > 4096u) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 convolution input channels exceed 4096");
+    }
+    const std::uint64_t padded_h =
+        static_cast<std::uint64_t>(job.h) + job.pad_top + job.pad_bottom;
+    const std::uint64_t padded_w =
+        static_cast<std::uint64_t>(job.w) + job.pad_left + job.pad_right;
+    if (padded_h < job.kernel || padded_w < job.kernel) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "RK3588 convolution kernel is larger than the padded input");
+    }
+    const std::uint64_t hout64 = (padded_h - job.kernel) / job.stride + 1u;
+    const std::uint64_t wout64 = (padded_w - job.kernel) / job.stride + 1u;
+    if (hout64 > kMaxCubeField + 1u || wout64 > kMaxCubeField + 1u ||
+        job.h > 8192u || job.w > 8192u) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 convolution geometry exceeds the cube fields");
+    }
+    const std::uint32_t hout = static_cast<std::uint32_t>(hout64);
+    const std::uint32_t wout = static_cast<std::uint32_t>(wout64);
+    if (!compact_c3 && job.h < 4u) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 dense convolution requires H >= 4");
+    }
+    // The DPU conv output plane is 4-pixel aligned, but the library's RK3588
+    // feature store is not plane padded.  Keep the unpadded layout by only
+    // accepting shapes whose input/output planes are already 4-pixel aligned
+    // (all YOLO feature maps satisfy this).
+    if ((hout * wout) % 4u != 0) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 convolution requires (Hout*Wout) % 4 == 0");
+    }
+    if (!compact_c3 && (job.h * job.w) % 4u != 0) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 convolution requires (H*W) % 4 == 0");
+    }
+
+    const std::uint32_t taps = job.kernel * job.kernel;
+    const std::uint32_t cin_pad = compact_c3 ? 8u : job.cin;
+    const std::uint32_t walign = align8(job.w);
+    const std::uint64_t input_bytes =
+        compact_c3
+            ? static_cast<std::uint64_t>(walign) * 3u * job.h * 2u
+            : static_cast<std::uint64_t>(job.cin) * job.h * job.w * 2u;
+    const std::uint64_t weight_bytes =
+        depthwise
+            ? static_cast<std::uint64_t>(job.cin) * taps * 2u
+            : static_cast<std::uint64_t>(job.cout) * cin_pad * taps * 2u;
+    const std::uint64_t output_bytes =
+        static_cast<std::uint64_t>(job.cout) * hout * wout * 2u;
+    if (!job.input->valid() || !job.weight->valid() ||
+        !job.output->valid()) {
+        throw Error(ErrorCode::InvalidState,
+                    "RK3588 convolution buffers are not valid");
+    }
+    if (job.input->size_bytes() < input_bytes ||
+        job.weight->size_bytes() < weight_bytes ||
+        job.output->size_bytes() < output_bytes) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "RK3588 convolution buffer is smaller than its logical tensor");
+    }
+    const std::uint64_t input_addr =
+        checked_addr(*job.input, "convolution input");
+    const std::uint64_t weight_addr =
+        checked_addr(*job.weight, "convolution weight");
+    const std::uint64_t output_addr =
+        checked_addr(*job.output, "convolution output");
+    require_region(input_addr, input_bytes, "convolution input");
+    require_region(weight_addr, weight_bytes, "convolution weight");
+    require_region(output_addr, output_bytes, "convolution output");
+
+    const bool has_bias = job.bias != nullptr;
+    std::uint64_t bias_addr = 0;
+    if (has_bias) {
+        if (!job.bias->valid() || job.bias->size_bytes() < job.cout * 4u) {
+            throw Error(ErrorCode::InvalidArgument,
+                        "RK3588 convolution bias buffer is smaller than N floats");
+        }
+        bias_addr = checked_addr(*job.bias, "convolution bias");
+        require_region(bias_addr, job.cout * 4u, "convolution bias");
+    }
+    const bool silu = job.activation == Activation::SiLU;
+    if (!silu && job.activation != Activation::None) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 convolution activation is not supported");
+    }
+
+    const auto device = ProgramAccess::state(program).device;
+    // Tasks write whole channel atoms (16 for dense, 32 for depthwise), so
+    // both the intermediate FP32 buffer and a directly written FP16 output
+    // need room for the padded channel count.
+    const std::uint32_t atom = depthwise ? 32u : 16u;
+    const std::uint32_t storage_cout = ((job.cout + atom - 1u) / atom) * atom;
+    if (!silu) {
+        const std::uint64_t required_output_bytes =
+            static_cast<std::uint64_t>(storage_cout) * hout * wout * 2u;
+        if (job.output->size_bytes() < required_output_bytes) {
+            throw Error(ErrorCode::InvalidArgument,
+                        "RK3588 convolution output buffer lacks channel-atom padding");
+        }
+    }
+    Buffer intermediate;
+    std::uint64_t intermediate_addr = 0;
+    if (silu) {
+        const std::uint64_t intermediate_bytes =
+            static_cast<std::uint64_t>(storage_cout) * hout * wout * 4u;
+        if (intermediate_bytes > kAddressLimit) {
+            throw Error(ErrorCode::Unsupported,
+                        "RK3588 convolution SiLU intermediate is too large");
+        }
+        intermediate = DeviceAccess::allocate(device, intermediate_bytes, 0);
+        intermediate_addr = checked_addr(intermediate, "convolution intermediate");
+        require_region(intermediate_addr, intermediate_bytes,
+                       "convolution intermediate");
+    }
+
+    struct Tile {
+        std::uint32_t c0 = 0;
+        std::uint32_t ct = 0;
+    };
+    std::vector<Tile> tiles;
+    std::uint32_t c_effective = job.cin;  // used for band row sizing
+    std::uint64_t plan_weight_bytes = weight_bytes;
+    if (depthwise) {
+        // Depthwise tasks use 32-channel channel tiles when a single task
+        // would need spatial banding; small inputs stay in one task.
+        bool single_band = true;
+        if (job.cin > 32u) {
+            const std::uint32_t wreq_full = std::min<std::uint32_t>(
+                3u, std::max<std::uint32_t>(
+                        1u, ceil_div(weight_bytes, kCbufBankBytes)));
+            const std::uint64_t row_full =
+                static_cast<std::uint64_t>(job.w) * job.cin * 2u;
+            const std::uint64_t cap_full =
+                (static_cast<std::uint64_t>(kCbufBanks - wreq_full) *
+                 kCbufBankBytes) /
+                row_full;
+            single_band = static_cast<std::uint64_t>(job.h) <= cap_full;
+        }
+        if (single_band) {
+            tiles.push_back(Tile{0u, job.cin});
+            c_effective = job.cin;
+        } else {
+            for (std::uint32_t c0 = 0; c0 < job.cin; c0 += 32u) {
+                const std::uint32_t ct = std::min(32u, job.cin - c0);
+                if (ct % 8u != 0) {
+                    throw Error(ErrorCode::Unsupported,
+                                "RK3588 depthwise channel tile is not a multiple of 8");
+                }
+                tiles.push_back(Tile{c0, ct});
+            }
+            c_effective = std::min(32u, job.cin);
+            plan_weight_bytes =
+                static_cast<std::uint64_t>(c_effective) * taps * 2u;
+        }
+    } else {
+        tiles.push_back(Tile{0u, job.cout});
+        c_effective = job.cin;
+    }
+
+    std::uint32_t weight_req = 1u;
+    if (compact_c3) {
+        weight_req = std::min<std::uint32_t>(
+            3u, std::max<std::uint32_t>(
+                    1u, ceil_div(plan_weight_bytes, kCbufBankBytes)));
+    } else if (!depthwise) {
+        const std::uint64_t atom_weight_bytes =
+            static_cast<std::uint64_t>(std::min(16u, job.cout)) * job.cin *
+            taps * 2u;
+        weight_req = std::max<std::uint32_t>(
+            3u, ceil_div(atom_weight_bytes, kCbufBankBytes));
+    }
+    if (weight_req >= kCbufBanks) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 convolution weight atom exceeds the CBUF budget");
+    }
+    const BandPlan plan = plan_bands(
+        job, hout, weight_req, compact_c3, depthwise, c_effective);
+
+    if (silu) {
+        // LUT-using jobs are submitted in PC-only mode (flags 0x1).
+        ProgramAccess::state(program).job_flags = 1u;
+        append_lut_loader(program, intermediate_addr, kSiluLut);
+    }
+    ProgramAccess::retain(program, *job.input);
+    ProgramAccess::retain(program, *job.weight);
+    ProgramAccess::retain(program, *job.output);
+    if (has_bias) {
+        ProgramAccess::retain(program, *job.bias);
+    }
+
+    const std::uint64_t full_plane_stride =
+        static_cast<std::uint64_t>(hout) * wout * 16u;
+    const std::uint32_t band_count =
+        static_cast<std::uint32_t>(plan.bands.size());
+
+    // The vendor keeps one CBUF split for the whole operator (sized for the
+    // largest band) instead of shrinking data banks for the last band.
+    std::uint32_t max_in_rows = 0;
+    for (const Band& band : plan.bands) {
+        max_in_rows = std::max(max_in_rows, band.in_rows);
+    }
+    const std::uint64_t max_band_input_bytes =
+        compact_c3
+            ? static_cast<std::uint64_t>(walign) * max_in_rows * 32u
+            : static_cast<std::uint64_t>(max_in_rows) * job.w *
+                  c_effective * 2u;
+    const std::uint32_t data_banks =
+        std::max(1u, ceil_div(max_band_input_bytes, kCbufBankBytes));
+    if (data_banks > kCbufBanks - 1u) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 convolution band exceeds the CBUF budget");
+    }
+    const std::uint32_t weight_banks = kCbufBanks - data_banks;
+
+    for (const Band& band : plan.bands) {
+        const std::uint64_t band_in_ptr =
+            compact_c3
+                ? input_addr + static_cast<std::uint64_t>(band.in_start) *
+                                   walign * 3u * 2u
+                : input_addr + static_cast<std::uint64_t>(band.in_start) *
+                                   job.w * 16u;
+        const std::uint64_t band_out_base =
+            (silu ? intermediate_addr : output_addr) +
+            static_cast<std::uint64_t>(band.out_start) * wout * 16u;
+        if (full_plane_stride > 0xffffffffu) {
+            throw Error(ErrorCode::Unsupported,
+                        "RK3588 convolution stride field overflows");
+        }
+        for (const Tile& tile : tiles) {
+            const std::uint32_t cin_task =
+                compact_c3 ? 3u : (depthwise ? tile.ct : job.cin);
+            const std::uint32_t cout_task =
+                depthwise ? tile.ct : job.cout;
+            const std::uint32_t grains =
+                grains_for(job, plan, band, compact_c3, band_count, cin_task);
+            const std::uint32_t entries =
+                compact_c3
+                    ? walign * band.in_rows
+                    : ceil_div(static_cast<std::uint64_t>(job.w) * cin_task,
+                               32u);
+            std::uint64_t in_ptr = band_in_ptr;
+            std::uint64_t weight_ptr = weight_addr;
+            std::uint64_t bias_ptr = bias_addr;
+            std::uint64_t out_ptr = band_out_base;
+            if (depthwise) {
+                const std::uint64_t input_plane_bytes =
+                    static_cast<std::uint64_t>(job.h) * job.w * 16u;
+                in_ptr += static_cast<std::uint64_t>(tile.c0 / 8u) *
+                          input_plane_bytes;
+                weight_ptr += static_cast<std::uint64_t>(tile.c0) * taps * 2u;
+                bias_ptr += static_cast<std::uint64_t>(tile.c0) * 4u;
+                const std::uint64_t out_channel_bytes =
+                    silu ? static_cast<std::uint64_t>(tile.c0 / 4u) *
+                               full_plane_stride
+                         : static_cast<std::uint64_t>(tile.c0 / 8u) *
+                               full_plane_stride;
+                out_ptr += out_channel_bytes;
+            }
+            const std::uint64_t actual_band_input_bytes =
+                compact_c3
+                    ? static_cast<std::uint64_t>(walign) * band.in_rows * 3u * 2u
+                    : static_cast<std::uint64_t>(band.in_rows) * job.w *
+                          cin_task * 2u;
+            if (in_ptr + actual_band_input_bytes > kAddressLimit ||
+                out_ptr >= kAddressLimit || weight_ptr >= kAddressLimit ||
+                (has_bias && bias_ptr >= kAddressLimit)) {
+                throw Error(ErrorCode::Unsupported,
+                            "RK3588 convolution band pointer is outside the 32-bit window");
+            }
+            if (entries * wout * band.out_rows > 0xffffffffu) {
+                throw Error(ErrorCode::Unsupported,
+                            "RK3588 convolution entry field overflows");
+            }
+            build_conv_task(program, job, band, weight_banks, data_banks,
+                            in_ptr, weight_ptr, out_ptr, bias_ptr, has_bias,
+                            silu, depthwise, compact_c3, hout, wout, grains,
+                            entries, cin_task, cout_task);
+        }
+    }
+
+    if (silu) {
+        append_fp32_to_fp16_convert(program, intermediate,
+                                    intermediate_addr, *job.output,
+                                    output_addr, hout, wout, job.cout);
+    }
+}
+
+namespace {
+
+struct ChunkFeasibility {
+    bool feasible = false;
+    std::uint32_t bands = 0;
+};
+
+ChunkFeasibility chunk_feasibility(const Conv2dJob& job, std::uint32_t hout,
+                                   std::uint32_t wout, std::uint32_t cc) {
+    (void)wout;
+    ChunkFeasibility result;
+    if (cc == 0 || cc % 16u != 0 || job.cout == 0 || job.stride == 0 ||
+        job.kernel == 0) {
+        return result;
+    }
+    const std::uint32_t taps = job.kernel * job.kernel;
+    const std::uint64_t atom_weight_bytes =
+        static_cast<std::uint64_t>(std::min(16u, job.cout)) * cc * taps * 2u;
+    const std::uint32_t weight_req = std::max<std::uint32_t>(
+        3u, ceil_div(atom_weight_bytes, kCbufBankBytes));
+    if (weight_req >= kCbufBanks) return result;
+    const std::uint32_t data_max = kCbufBanks - weight_req;
+    const std::uint64_t row_bytes =
+        static_cast<std::uint64_t>(job.w) * cc * 2u;
+    if (row_bytes == 0) return result;
+    const std::uint64_t cap_rows =
+        static_cast<std::uint64_t>(data_max) * kCbufBankBytes / row_bytes;
+    if (cap_rows < job.kernel) return result;
+    std::uint32_t out_start = 0;
+    std::uint32_t bands = 0;
+    while (out_start < hout) {
+        const std::int64_t start =
+            static_cast<std::int64_t>(out_start) * job.stride -
+            static_cast<std::int64_t>(job.pad_top);
+        const std::uint32_t in_start =
+            start > 0 ? static_cast<std::uint32_t>(start) : 0u;
+        if (in_start >= job.h) return result;
+        const std::uint32_t remaining = job.h - in_start;
+        const std::uint32_t in_rows = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(remaining, cap_rows));
+        if (in_rows == 0) return result;
+        const bool last = in_rows == remaining;
+        const std::uint32_t pad_top_band = in_start == 0 ? job.pad_top : 0u;
+        const std::uint32_t pad_bottom_band = last ? job.pad_bottom : 0u;
+        const std::uint64_t span =
+            static_cast<std::uint64_t>(in_rows) + pad_top_band + pad_bottom_band;
+        if (span < job.kernel) return result;
+        std::uint32_t out_rows = static_cast<std::uint32_t>(
+            (span - job.kernel) / job.stride + 1u);
+        if (out_start + out_rows > hout) out_rows = hout - out_start;
+        if (out_rows == 0) return result;
+        out_start += out_rows;
+        ++bands;
+        if (bands > 100000u) return result;
+    }
+    result.feasible = true;
+    result.bands = bands;
+    return result;
+}
+
+}  // namespace
+
+Conv2dChannelPlan conv2d_channel_plan(const Conv2dJob& job) {
+    Conv2dChannelPlan plan;
+    if (job.depthwise || job.compact_c3 || job.cin < 32u ||
+        job.cin % 16u != 0 || job.cout % 16u != 0) {
+        return plan;
+    }
+    const std::uint64_t padded_h =
+        static_cast<std::uint64_t>(job.h) + job.pad_top + job.pad_bottom;
+    const std::uint64_t padded_w =
+        static_cast<std::uint64_t>(job.w) + job.pad_left + job.pad_right;
+    if (padded_h < job.kernel || padded_w < job.kernel) return plan;
+    const std::uint32_t hout = static_cast<std::uint32_t>(
+        (padded_h - job.kernel) / job.stride + 1u);
+    const std::uint32_t wout = static_cast<std::uint32_t>(
+        (padded_w - job.kernel) / job.stride + 1u);
+    const ChunkFeasibility single =
+        chunk_feasibility(job, hout, wout, job.cin);
+    const std::uint32_t groups = job.cin / 16u;
+    std::uint32_t nchunks = 1;
+    if (job.cin > 128u && (!single.feasible || single.bands > 4u)) {
+        nchunks = (job.cin + 127u) / 128u;
+    } else if (!single.feasible && job.cin > 16u) {
+        nchunks = 2u;
+    }
+    bool all_ok = false;
+    while (nchunks >= 2u && nchunks <= groups) {
+        all_ok = true;
+        const std::uint32_t base_groups = groups / nchunks;
+        const std::uint32_t rem_groups = groups % nchunks;
+        std::uint32_t sum = 0;
+        for (std::uint32_t i = 0; i < nchunks; ++i) {
+            const std::uint32_t g = base_groups + (i < rem_groups ? 1u : 0u);
+            const std::uint32_t cc = g * 16u;
+            if (g == 0 ||
+                !chunk_feasibility(job, hout, wout, cc).feasible) {
+                all_ok = false;
+                break;
+            }
+            sum += cc;
+        }
+        if (sum != job.cin) all_ok = false;
+        if (all_ok) break;
+        ++nchunks;
+    }
+    if (nchunks < 2u) {
+        return plan;  // single chunk is sufficient
+    }
+    plan.required = true;
+    if (nchunks > groups || !all_ok) {
+        return plan;  // required but no valid partition
+    }
+    const std::uint32_t base_groups = groups / nchunks;
+    const std::uint32_t rem_groups = groups % nchunks;
+    for (std::uint32_t i = 0; i < nchunks; ++i) {
+        const std::uint32_t g = base_groups + (i < rem_groups ? 1u : 0u);
+        plan.chunks.push_back(g * 16u);
+    }
+    return plan;
+}
+
+}  // namespace rknpu::arch::rk3588

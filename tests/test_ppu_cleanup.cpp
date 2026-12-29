@@ -54,6 +54,14 @@ int main() {
         }
         std::printf("PPU-last cleanup: next non-PPU job completed\n");
         return 0;
+    } catch (const rknpu::Error& error) {
+        if (error.code() == rknpu::ErrorCode::DeviceNotFound ||
+            error.code() == rknpu::ErrorCode::PermissionDenied) {
+            std::printf("skipped: %s\n", error.what());
+            return 77;
+        }
+        std::fprintf(stderr, "PPU cleanup test failed: %s\n", error.what());
+        return 1;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "PPU cleanup test failed: %s\n", error.what());
         return 1;

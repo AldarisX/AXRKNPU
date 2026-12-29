@@ -1,0 +1,50 @@
+// encoders.hpp - private RK3588 register encoder entry points
+#pragma once
+
+#include "arch/machine.hpp"
+
+namespace rknpu::arch::rk3588 {
+
+void encode_matmul(Program& program, const MatMulJob& job);
+void encode_elementwise(Program& program, const ElementwiseJob& job);
+void encode_concat(Program& program, const ConcatJob& job);
+void encode_split(Program& program, const SplitJob& job);
+void encode_activation(Program& program, const ActivationJob& job);
+void encode_pool2d(Program& program, const Pool2dJob& job);
+void encode_upsample(Program& program, const UpsampleJob& job);
+void encode_conv2d(Program& program, const Conv2dJob& job);
+void encode_softmax(Program& program, const SoftmaxJob& job);
+void encode_matmul_b_pack(Program& program, const MatMulBPackJob& job);
+void encode_layout_transform(Program& program, const LayoutTransformJob& job);
+void encode_feature_transpose(Program& program, const FeatureTransposeJob& job);
+Conv2dChannelPlan conv2d_channel_plan(const Conv2dJob& job);
+
+// Shared DPU helpers.
+void append_lut_loader(Program& program, std::uint64_t scratch_address,
+                       const std::uint32_t tables[2][513]);
+void append_fp32_to_fp16_convert(Program& program,
+                                 const Buffer& intermediate,
+                                 std::uint64_t intermediate_address,
+                                 const Buffer& output,
+                                 std::uint64_t output_address, std::uint32_t h,
+                                 std::uint32_t w, std::uint32_t n);
+
+// Device-side FP16 feature copy over [C/8][H*W][8] planes.  Offsets are byte
+// offsets into the feature storage (multiples of 16) and the copied region
+// holds `channels` channels (multiple of 8) of `width` pixels.
+constexpr std::uint32_t kMaxCopyWidth = 8192u;
+constexpr std::uint32_t kMaxCopyChannels = 4096u;
+void append_feature_copy(Program& program, const Buffer& source,
+                         std::uint64_t source_offset,
+                         const Buffer& destination,
+                         std::uint64_t destination_offset, std::uint32_t h,
+                         std::uint32_t w, std::uint32_t channels);
+
+// Gather one spatial row of a [C][H][1] Feature into a compact FP16 [C]
+// vector using the feature-plane surface notch.
+void append_feature_row_to_normal(Program& program,
+                                  std::uint64_t feature_addr,
+                                  std::uint32_t h, std::uint32_t c,
+                                  std::uint32_t row, std::uint64_t dst_addr);
+
+}  // namespace rknpu::arch::rk3588

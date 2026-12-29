@@ -125,6 +125,10 @@ public:
 
     bool valid() const noexcept;
     const DeviceInfo& info() const;
+    // SoC capability queries for optional fused/graph optimizations.
+    bool supports_scaled_silu() const;
+    bool supports_conv2d_add() const;
+    bool matmul_b_as_conv_weight_supported(uint32_t k, uint32_t n) const;
 
     // Allocate host-visible, non-cacheable device memory. The driver rounds
     // the size up to a page; size_bytes() reports the actual allocation.
@@ -142,6 +146,11 @@ public:
     // against the underlying allocation; ops use the view's base address.
     Tensor create_feature_view(const Buffer& buffer, const Shape& shape,
                                std::size_t offset_bytes = 0) const;
+    // Zero-copy Feature view starting at a channel offset inside a larger
+    // Feature buffer.  The offset is interpreted in the SoC's channel atom
+    // layout, so callers do not need to know plane-byte formulas.
+    Tensor create_feature_channel_view(const Buffer& buffer, const Shape& shape,
+                                       uint32_t channel_offset) const;
 
     // Zero-copy view of a Feature tensor with another [C][H][W] shape.
     // The channel count and H*W must be preserved (the aligned C2 storage is
@@ -169,11 +178,15 @@ public:
     // selected by this device. These functions only rearrange/convert host
     // data for the internal operator layouts; they are not CPU operator
     // fallbacks. They throw Unsupported on architectures whose layout codec
-    // has not been implemented (currently anything other than RK356x).
+    // has not been implemented. Both RK356x and RK3588 support all helpers
+    // below.
     //
     // NCHW feature source is a single sample [C][H][W] in FP32. The packed
-    // feature is FP16 in the backend's native planar layout. C must be a
-    // multiple of the backend channel atom (RK356x: 4).
+    // feature is FP16 in the backend's native planar layout. RK356x requires
+    // C to be a multiple of its 4-channel atom; RK3588 accepts any logical C
+    // and pads storage to the next 8-channel atom. RK3588 feature storage is
+    // [align8(C)/8][H][W][8] with no plane tail padding; RK356x uses
+    // [C/4][align4(H*W)][4] for Aligned.
     std::vector<std::uint16_t> pack_feature_nchw_fp32(
         const std::vector<float>& src, uint32_t c, uint32_t h, uint32_t w,
         FeatureLayout layout) const;
@@ -187,6 +200,9 @@ public:
     // layout, not a padded C=16 feature.
     std::vector<std::uint16_t> pack_compact_c3_nchw_fp16(
         const std::vector<float>& src, uint32_t h, uint32_t w) const;
+    // Byte size of the compact C=3 buffer returned by
+    // pack_compact_c3_nchw_fp16 (layout is SoC-specific).
+    std::size_t compact_c3_storage_bytes(uint32_t h, uint32_t w) const;
     // Normal [N][3][K][K] FP32 conv weights -> compact FP16 layout
     // [N/8][K*K][8][4], with channel 3 zero-filled. Requires N%8==0.
     std::vector<std::uint16_t> pack_conv_weight_c3_fp16(
@@ -202,10 +218,19 @@ public:
     // [C/16][K*K][16]. Requires C%16==0.
     std::vector<std::uint16_t> pack_depthwise_weight_fp16(
         const std::vector<float>& src, uint32_t c, uint32_t kernel) const;
-    // Normal [K][N] FP32 MatMul B weights -> native FP16 layout
-    // [N/8][K/16][8][16]. Requires K%16==0 and N%8==0.
+    // Normal [K][N] FP32 MatMul B weights -> backend native FP16 layout.
+    // RK356x: [N/8][K/16][8][16]. RK3588:
+    // [align32(N)/16][align32(K)/32][16][32], with padding zeroed and a
+    // padded destination size of align32(K)*align32(N). Requires K%16==0 and
+    // N%8==0. RK3588 native-A MatMul accepts K%16 (zero-padded K) and N%8
+    // (extra output channels use the feature tail); normal A still needs
+    // K%32.
     std::vector<std::uint16_t> pack_matmul_weight_fp16(
         const std::vector<float>& src, uint32_t k, uint32_t n) const;
+
+    // Byte size of the destination buffer for Program::pack_matmul_b_transposed
+    // with a contiguous [N][K] source.  Includes the SoC-specific padding.
+    std::size_t matmul_b_storage_bytes(uint32_t n, uint32_t k) const;
 
 private:
     explicit Device(std::shared_ptr<detail::DeviceState> state);

@@ -37,5 +37,7 @@ std::vector<std::uint16_t> pack_conv_weight_c3_fp16(
     const std::vector<float>& src, uint32_t n, uint32_t kernel);
 std::size_t feature_storage_bytes(
     uint32_t c, uint32_t h, uint32_t w, FeatureLayout layout);
+std::size_t compact_c3_storage_bytes(uint32_t h, uint32_t w);
+std::size_t matmul_b_storage_bytes(uint32_t n, uint32_t k);
 
 }  // namespace rknpu::arch::rk356x

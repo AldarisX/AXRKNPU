@@ -1,0 +1,224 @@
+# RK3588 NPU 后端适配记录
+
+更新日期：2026-12-29。
+
+## 1. 结论与边界
+
+本库按“一个公共 API、多个 SoC 架构后端”适配。公共 `Device`、`Buffer`、
+`Tensor`、`Program`、host I/O 和测试组织复用了 RK356x 的已有代码；硬件相关
+部分放在 `src/arch/rk3588/`，没有把 RK3566 的寄存器位域写进通用层。
+
+当前 RK3588 已实现：
+
+- SoC 识别与 3 核 / 12 × 32 KiB CBUF / PC `amount_scale=2` profile。
+- C2=8 的 RK3588 FP16 Feature host 布局：`[align8(C)/8][H][W][8]`，当前平面无
+  尾部 padding，`Compact` 与 `Aligned` 物理大小相同。逻辑 C 可以不是 8 的
+  倍数（例如 YOLO26 的 C=4 box 头）：存储向上补齐到 8 通道原子，pack/unpack
+  只暴露且只读取逻辑 C 个通道。
+- MatMul 权重 host 打包：输入 normal `[K][N]`，输出
+  `[Npad/16][Kpad/32][16][32]`，其中 `Npad=align32(N)`、
+  `Kpad=align32(K)`，padding 清零。
+- 单核 FP16 MatMul 编码器：
+  - 支持 normal A `[M][K]` 与 native A Feature `[C=K][M][1]`；
+  - 输出 native-D Feature `[C=N][M][1]`，布局为 `[N/8][M][8]`；
+  - native A 允许 `K % 16 == 0`（权重补零到 32）与 `N % 8 == 0`（输出尾部
+    使用 Feature 32 通道 padding）；normal A 要求 `K % 32 == 0`；
+    `K/N <= 8192`、`1 <= M <= 65535`；
+  - M 按 CBUF 预算自动切 task（native 与 normal 路径各自计算），多 task
+    通过既有 PC chain 提交；
+  - 暂不支持 M/N/K 通道切分、split-K、融合 bias/SiLU/EW 或 PPU 收尾。
+- 单核提交适配：`subcore_task[]` 显式路由到 core 0；BO 复用厂商标志
+  `0x403`（任务描述符另加 kernel mapping `0x8`），`mem_core_mask=1`；
+  PC chain 由通用 `Program` 按 `amount_scale=2` 生成。profile 的
+  `subcore_task_slots` 为 5：驱动在 1/2 核时读取 `subcore_task[0..1]`，
+  在 3 核时读取 `subcore_task[2..4]`（见 rknpu 0.9.8 `rknpu_job.c`）。
+- 三核并行调度（实机验证）：编码器把互不依赖、写不重叠的任务放入一个
+  并行组（`ProgramAccess::ParallelScope` / `RawTask::parallel_group`）。
+  `Program::submit` 把并行组轮询分配到 1/2/3 个核（`Program::set_core_limit`
+  可限制核数，1 表示禁用），每个核内是一条以终止 tail 结尾的独立 PC 链，
+  组与组/串行任务之间用同步 ioctl 屏障隔离依赖。当前 MatMul 的 M tile、
+  concat 的输入段和 split 的输出段标记为并行组。
+- FP16 DPU+DPU_RDMA 逐元素（实机验证）：同形状 `Add/Sub/Mul/Max`，
+  feature 使用独立的 W/H 字段（`H`/`W` 各 ≤8192），`EW_CFG` 由 add/sub/max
+  的 ALU 码和 mul 的乘法路径组成，要求 `C%8==0`、`C<=4096`。
+  `relu` 通过通用 `Sub(x,x)`+`Max` 组合已在实机通过（`8x8x16`、`20x20x32`）。
+  `Div` 的候选配置在板上返回全零或实际执行乘法，未找到可用配置，保持
+  `Unsupported`。
+- Concat/Split（实机验证）：每个通道段一个 DPU 纯拷贝任务（BS/BN/EW
+  bypass、ERDMA 禁用、MRDMA 读取），利用 C2=8 平面在通道轴连续的特性，
+  按 `channel_offset*H*W*2` 字节偏移写入/读取；多段作为并行组分配到多核。
+  要求各段通道数 `%8==0`、独立 `H`/`W` 各 ≤8192、总通道 `<=4096`。
+- RK3588 FP16 Conv（实机验证）：支持 dense、depthwise 与 compact C=3，
+  FP16 权重/特征与 FP32 bias，可选融合 SiLU；N 支持 4/8/16/32/64/80/128/256
+  及 C=80 等输入（逻辑 C 非 8 倍数时 Feature 按 8 通道原子补齐）。权重按
+  `N/16`（dense）、`C/32`（depthwise）和 tap 分块；dense 的 CBUF 至少预留
+  一个 16 通道输出原子的完整 `C*K*K` 权重块所需 bank（且不少于 3 个），
+  depthwise 预留 1 个；其余 bank 给特征 band，空间 band 划分固定使用最大
+  band 的输入字节数计算 CBUF 划分，并在同一算子的所有 band 间共用。C 过大
+  导致单任务放不下 kernel 行时，由库的 host-weight `Program::conv2d` 按
+  `Architecture::conv2d_channel_plan` 划分为 128 通道块并在设备侧 Add 累加
+  部分和（与厂商策略一致）；compact C3 输入与 MatMul B 打包缓冲尺寸由
+  `Device` 的尺寸查询接口给出，yolo.cpp 后端不再包含 SoC 分支或布局公式。
+  depthwise 在单 band 放不下时按 32/32/16 通道 tile 拆分，共用 band 计划；
+  输出平面按 8 通道 Feature 存储，要求输出 `H*W` 为 4 倍数（C3 还要求
+  `W%8==0`）。C=80、C=128 等 `DATA_SIZE1` 高位按 `(C-1)&0x3f` 编码。
+- RK3588 MaxPool（PPU）与最近邻 2× Upsample（DPU unpooling）（实机验证）：
+  MaxPool 支持带 padding 的 k3/k5 等形状，W=20 的 5×5 s1 p2 会拆成两个
+  strip 并带 notch；Upsample 支持 `[C][H][W]` 的多通道形状。
+- RK3588 Sigmoid/SiLU/ReLU（实机验证）：Sigmoid 使用 LUT loader + DPU
+  LUT 任务；SiLU 由 Sigmoid + 逐元素 Mul 组合，或卷积融合路径中的
+  LUT loader + FP32 中间缓冲 + FP32→FP16 convert。Exp 使用同一 LUT
+  loader/DPU 任务和 Q15 Exp 表，供 Softmax 使用。
+- RK3588 逐元素 Div 与 per-channel 广播（实机验证）：Div 使用
+  `EW_CFG=0x8303c0`、`DATA_FORMAT=0x48000002`、ERDMA feature `0x17841`
+  和 `DPU 4084=1`；per-channel 广播通过 ERDMA data_mode=0
+  （`RDMA 5034=8`、`EW_SURF_STRIDE=16`）实现 Add/Mul/Div/Max，EW_CFG
+  清除 multi-pixel 位。广播 Sub 仍保持 `Unsupported`。
+- RK3588 Softmax（实机验证）：`[C][H][1]`（H%4==0）使用 chained PPU
+  MaxPool（kernel 8×1，stride 8×1，中间高度可为任意值，RK3588 PPU 通过
+  显式 surface stride Address，无需 4 像素对齐）、广播 Add/Mul、Exp LUT、
+  Mul 平方、chained depthwise 3×3 行求和（4 像素对齐）以及广播 Div；
+  row0 通过 RDMA surface-notch 收集为紧凑 `[C]` 向量。`C=400,H=400,
+  scale=0.176777` 最大误差约 8e-5；H=4/8/12/20 也通过。
+- RK3588 Feature↔normal / transpose / MatMul B 打包（实机验证）：
+  feature_to_normal 按 token 用 RDMA surface notch 收集 C 个通道；
+  normal_to_feature 按 8 通道组用 RDMA line notch 跳过正常行剩余通道；
+  transpose_feature 走 F2N→B 打包→native-A identity MatMul 快路径；
+  B 打包按 16×32 块用 line notch 批量搬运（K 尾块逐行写有效前缀并清零块）。
+  MatMul 现支持 native-A `K%16`（权重补零）与 `N%8`（输出尾部利用
+  feature 32 通道 padding）；normal A 仍需 K%32。`400×32×400` 与
+  `400×400×64` 实机 0 mismatch。
+- 通道原子写越界修复：卷积任务会写入对齐后的完整通道原子（dense 16、
+  depthwise 32；例如 depthwise C=80 的 16 通道尾 tile 实际写 32 通道）。
+  `Device::create_feature_tensor` 因此在逻辑字节数之外预留到 32 通道对齐
+  的尾部空间，conv 的 SiLU FP32 中间缓冲按对齐通道数分配，并在编码时
+  检查非 SiLU 输出缓冲是否具备该尾部空间。
+
+当前 RK3588 仍为 `Unsupported` 的路径：per-channel 广播 Sub、normal-A 非
+32 倍数 K、Softmax 的 H 非 4 倍数等少数边界。attention 所需的 QK^T、
+scale、Softmax、PV、layout 变换和 B 打包均已可在 NPU 上执行；MatMul 的
+M tile、concat/split 的通道段可按 1/2/3 核并行。
+
+### 1.1 卷积寄存器实现要点（抓包核对）
+
+- dense 输出原子宽 16，depthwise 为 32：`CORE 3018`、`DPU 4058`、
+  `RDMA 5014` 使用 `align_atom(N)-1`；`DPU 403c` 为
+  `((N-1)<<16)|(align_atom(N)-1)`；`CNA 1024` 高位为 `(C-1)&0x3f`、低位为
+  对齐后的 C。dense 权重布局为 `[N/16][C/32][tap][nchunk][cchunk]`，
+  depthwise 为 `[C/32][tap][cchunk]`，C3 为 `[N/16][tap][nchunk][8]`。
+- bias 走 RDMA：`DPU 4040=0x20150`、`DPU_RDMA 501c=2`、`5020=bias_addr`，
+  `5044` dense 为 `0x17850`、depthwise 为 `0x17856`。
+- 融合 SiLU 的任务顺序：LUT loader（1097 words）→ 各 band 的 conv 任务 →
+  一个 FP32→FP16 convert（69 words）。DPU/RDMA 的唤醒字 `4004`/`5004`
+  必须紧邻在任务体前部（顺序错误会挂起），`job_flags=1`（PC-only）对含
+  LUT 的 Program 是必须的。
+- 权重以流式方式读取：weight bank 需求按
+  `min(3, ceil(weight_bytes/32768))` 预留，其余 bank 留给特征 band；
+  band 规划与 CBUF 划分在同一算子的所有 task 间保持一致。
+- depthwise 通道 tiling：`Tile` 的 `c0` 以 32 为步进，tile 的输入偏移为
+  `(c0/8)*H*W*16`，权重偏移为 `c0*tap*2`，bias 偏移为 `c0*4`，输出
+  （silu 为 FP32 中间缓冲）偏移为 `(c0/4)*Hout*Wout*16`（非 silu 为
+  `(c0/8)*Hout*Wout*16`）。grains 采用对所有已知抓包不小于厂商值的保守
+  上限（dense 用 `ceil(1024/entries)+2`，depthwise 的 `entries` 按
+  `min(C,32)` 计算）；需要 `grains <= 1023`。
+
+## 2. MatMul 寄存器编码依据
+
+RK3588 与 RK3566 的 CNA/CORE/DPU 字段位置和布局不同，因此 RK3588 编码器
+是独立实现，不调用 `src/arch/rk356x/` 的寄存器编码。指令体编码为 108 个
+qword；任务使用 `enable_mask=0x0d`、`op_idx=0`、`int_mask=0x300`，
+PC tail 由公共 `Program::submit()` 生成。
+
+实现依据包括 RK3588 NPU 的公开寄存器说明、厂商 `rknpu` 驱动 ABI，以及公开
+开源实现中的寄存器配置资料。编码器的输出已用离线生成的参考寄存器体做过
+逐 word 对照，覆盖 normal/native A 与 M split 样例；这只是寄存器级一致性
+检查，不替代板端验证。
+
+关键硬件约束：
+
+- FP16 Feature 通道原子为 C2=8；MatMul 权重原子为 N0=16、K0=32。
+- normal A 的 CNA 行 stride 和 weight bank 预留与 native A 不同；native A
+  需要按 8-channel Feature 布局读取，且按 M 切块时使用 full-M 的地址 stride。
+- native-D 输出通过 DPU `SURF_STRIDE = full_M * 16` 和
+  `SURFACE_ADD = full_M * 32` 写入无 plane padding 的 `[N/8][M][8]`。
+- PC `PC_REGISTER_AMOUNTS` 使用两 word 单位；公共 `PcChainSpec` 已提供
+  `amount_scale=2`。
+
+## 3. 运行环境（已解除阻塞）
+
+当前工作机为 Orange Pi 5 Plus（RK3588），内核
+`6.12.0-current-rockchip-rk3588`。此前文档记录的“无 `/dev/dri`、无 rknpu
+设备”已不再成立：现已有 `/dev/dri/card1`（DRIVER=RKNPU，卡 1，render
+节点 `/dev/dri/renderD129`），内核日志 `rknpu 0.9.8 20240828`，设备树
+`rockchip,rk3588-rknpu`，SoC=rk3588、3 核、IOMMU=yes，当前用户属于
+`render`/`video` 组可直接访问。
+
+`test_device_smoke` 与 `test_rk3588_matmul` 已在实机通过（见第 4 节）。
+
+## 4. 实机验证记录
+
+环境：`/dev/dri/card1`（RKNPU），rknpu 0.9.8（版本字段 `0x38c`），
+SoC=rk3588，3 核，IOMMU=yes。
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build -j4
+ctest --test-dir build --output-on-failure
+```
+
+结果（2026-12-29）：
+
+- `device_smoke`：通过（打开 card1，识别 3 核）。
+- `rk3588_host_layout_regs`：通过（host 布局与寄存器体离线对照）。
+- `rk3588_fp16_matmul`：通过，normal/native A 各形状均 0 mismatch：
+  `40x64x64`、`1050x64x32`（2 个 task）、`3000x64x32`
+  （3 个 M tile；默认 3 核并行、`set_core_limit(2)` 2 核、
+  `set_core_limit(1)` 串行，结果与 CPU 参考一致）。
+- `rk3588_fp16_ew`：通过，Add/Sub/Mul/Max 在 `16x8x8`、`64x20x20`、
+  `64x80x80` 上均 0 mismatch（Mul 最大误差约 2e-3，为 FP16 舍入）；
+  ReLU 在 `8x8x16`、`20x20x32` 上 0 mismatch；Div 在三种形状上通过
+  （最大误差约 0.0104，FP16 舍入）；广播 Add/Mul/Div 在 `16x8x8` /
+  `64x20x20` 上通过。
+- `rk3588_concat_split`：通过，concat（`16+32+16`@20×20、`64+64`@40×40）
+  与 split（`16+16+32`@20×20、`8+24`@80×80）逐元素一致。
+- `rk3588_conv`：通过 21 个用例、0 mismatch（或 FP16 舍入级误差），覆盖
+  dense（8×8×16→16 k3、8×8×32→16 k1、12×12×16→32 k3s2p1、128×128×16 分
+  band、16×20×32×32 融合 SiLU、48×48×64→32 分 band+SiLU）、depthwise
+  （16×16×32 有无 SiLU、20×20×80→80 有无 SiLU、40×40×80→80、80×80×80→80
+  多 band+32/32/16 通道 tiling）、compact C3（16×16×3→16、s2 W=16、128×128
+  banded）、C=80 普通卷积（20×20 与 80×80）、C=128→256 k3s2、N=8 有无
+  SiLU。最大误差 ≤0.004。另新增 `n4`（C=16→4 k1）、`c512n64`（512→64
+  k3s1p1 20×20 SiLU）、`c256n256`（256→256 k3s1p1 20×20 SiLU），以及
+  host-weight 单块/分块用例 `raw_dense_silu`、`raw_dw_silu`、`raw_tiled_silu`
+  （C=256,N=16,H=32,W=72,k3s2，触发 {128,128} 分块）和 `raw_tiled`，均 0
+  mismatch。`tests/test_architecture` 同时验证两端的通道分块计划与尺寸查询。
+- `rk3588_pool_upsample`：通过，MaxPool（8×8×32 k5s1p2、20×20×64 k5s1p2、
+  12×12×32 k3s1p1）与 Upsample（4×4×32、6×8×16、20×20×64）均 0 mismatch。
+- `rk3588_softmax`：通过，C=16/H=4、8、12、20，C=32/H=20/scale=0.5，
+  C=400/H=400/scale=0.176777，均 0 mismatch；attention 尺寸最大误差约
+  8e-5，其余约 1e-3。
+- `rk3588_layout_transforms`：通过，F2N/N2F 在 C=32/64/400、T=400 上
+  0 mismatch；B 打包 `N=400,K=32` 与 `N=64,K=400` 与 host 打包逐 word
+  一致；transpose `C=64,T=400` 与 `C=400,T=400` 均 0 mismatch。
+- MatMul 新增 `400×32×400` 与 `400×400×64`（native A，非 32 倍数 N/K）
+  0 mismatch。
+- 其余 RK356x 硬件测试按 SoC 条件跳过（不把跳过计为通过）。
+
+注意：实机测试需当前用户可访问 NPU 的 DRM 节点（属于 `render` 组）。
+
+## 5. 后续工作
+
+1. ~~实机确认单核 MatMul 与 PC chain（含 2 个以上 task）~~ 已完成。
+2. ~~将三核拆分和 `subcore_task[]` 路由接入提交层~~ 已完成（并行组 +
+   同步屏障；MatMul M tile 为第一个并行组，1/2/3 核实机通过）。
+3. 继续优化 RK3588 attention：当前 yolo.cpp 的 C2PSA attention 已在 NPU
+   上完成（QK^T、Softmax、PV、layout、B 打包），但每个 head 耗时仍可优化；
+   可进一步减少 F2N 的逐 token 任务数并优化 transpose 的 B 打包任务数。
+   仍可补齐广播 Sub、normal-A 非 32 倍数 K、Softmax 非 4 倍数 H。通道分块、
+   权重打包和尺寸查询已经收进库的 host-weight `Program::conv2d` 与 `Device`
+   接口，yolo.cpp 中不再保留 SoC 分支。
+4. 为 RK3588 增加更多端到端模型测试；未验证的路径继续保持 `Unsupported`，
+   不静默回退 CPU。当前 `test_rk3588_conv` 已覆盖 depthwise 通道 tiling 与
+   邻接缓冲越界回归，新增卷积/算子时应保留同类用例。
+5. 将多核调度从“并行组 + 屏障”扩展为显式多链计划（TaskChain），支持
+   跨算子同时运行与更细的负载均衡。

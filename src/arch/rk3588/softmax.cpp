@@ -1,0 +1,294 @@
+// softmax.cpp - RK3588 pure-NPU row-wise FP16 Softmax for [C][H][1]
+// Features.
+//
+// Algorithm (all device-side):
+//   * row max:   chained PPU MaxPool (kernel 3x1, stride 3x1) with neutral
+//                bottom padding so every intermediate height stays a
+//                multiple of four pixels;
+//   * shift:     compact row max -> EW Sub(0, max) -> per-channel broadcast
+//                Add of the negated max;
+//   * exp:       per-channel broadcast Mul by scale/2, Exp LUT activation,
+//                same-shape Mul to square the half exponent (extends the LUT
+//                range from ~6.3 to ~12.6);
+//   * row sum:   chained depthwise 3x3 conv (ones in the centre column,
+//                stride 3, left/right pad 1) with zero bottom padding;
+//   * divide:    compact row sum -> per-channel broadcast Div.
+// The reduced tensors keep all real data in row 0 of a 4-pixel-aligned
+// Feature; a DPU row gather packs row 0 into the compact [C] EW vector.
+
+#include "arch/rk3588/encoders.hpp"
+
+#include "arch/fp16.hpp"
+#include "arch/rk3588/layout.hpp"
+#include "access.hpp"
+#include "program_internal.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+namespace rknpu::arch::rk3588 {
+
+using namespace rknpu::detail;
+
+namespace {
+
+std::uint32_t align32(std::uint32_t v) { return (v + 31u) & ~31u; }
+
+std::uint32_t align4(std::uint32_t v) { return (v + 3u) & ~3u; }
+
+struct ReductionStage {
+    std::uint32_t h_in = 0;
+    std::uint32_t h_out = 0;
+    std::uint32_t pad_bottom = 0;
+};
+
+// MaxPool plan: PPU supports arbitrary plane heights (the destination surface
+// stride is explicit), so a kernel of 8 rows with stride 8 needs only 0..7
+// rows of neutral bottom padding.  H=400 becomes 50 -> 7 -> 1.
+std::vector<ReductionStage> make_max_stages(std::uint32_t h) {
+    std::vector<ReductionStage> stages;
+    std::uint32_t cur_h = h;
+    while (cur_h > 1u) {
+        const std::uint32_t pad = (8u - (cur_h % 8u)) % 8u;
+        const std::uint32_t out_h = (cur_h + pad) / 8u;
+        stages.push_back(ReductionStage{cur_h, out_h, pad});
+        cur_h = out_h;
+    }
+    return stages;
+}
+
+// Sum plan: the depthwise-conv path requires 4-pixel aligned feature planes,
+// so keep every intermediate height a multiple of four with a 3x3 stride-3
+// reduction.  Padding rows are zero (neutral for the sum) and the real data
+// eventually collapses into row 0 of a 4-row Feature.
+std::vector<ReductionStage> make_stages(std::uint32_t h) {
+    std::vector<ReductionStage> stages;
+    std::uint32_t cur_h = h;
+    std::uint32_t real_rows = h;
+    while (real_rows > 1u) {
+        const std::uint32_t needed = (cur_h + 2u) / 3u;
+        const std::uint32_t out_h =
+            std::max(4u, align4(needed));
+        const std::uint32_t pad_bottom = out_h * 3u - cur_h;
+        stages.push_back(ReductionStage{cur_h, out_h, pad_bottom});
+        real_rows = (real_rows + 2u) / 3u;
+        cur_h = out_h;
+    }
+    return stages;
+}
+
+}  // namespace
+
+void encode_softmax(Program& program, const SoftmaxJob& job) {
+    if (job.input == nullptr || job.output == nullptr) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "RK3588 Softmax input and output buffers are required");
+    }
+    const std::uint32_t c = job.c;
+    const std::uint32_t h = job.h;
+    if (c == 0 || h == 0 || c % 16u != 0 || c > 4096u) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 Softmax requires C % 16 == 0 and C <= 4096");
+    }
+    if (h % 4u != 0 || h > 1022u) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 Softmax requires H % 4 == 0 and H <= 1022");
+    }
+    if (!(job.scale > 0.0f)) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "RK3588 Softmax scale must be positive");
+    }
+    const std::uint64_t feature_bytes =
+        static_cast<std::uint64_t>(c) * h * 2u;
+    if (job.input->size_bytes() < feature_bytes ||
+        job.output->size_bytes() < feature_bytes) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "RK3588 Softmax buffer is smaller than C*H*2");
+    }
+    auto state = ProgramAccess::shared_state(program);
+    if (!state || !state->device) {
+        throw Error(ErrorCode::InvalidState,
+                    "RK3588 Softmax has no device context");
+    }
+    const std::shared_ptr<DeviceState> device = state->device;
+    ProgramAccess::retain(program, *job.input);
+    ProgramAccess::retain(program, *job.output);
+
+    auto alloc_raw = [&](std::uint64_t bytes) {
+        if (bytes == 0 || bytes > std::numeric_limits<std::uint32_t>::max()) {
+            throw Error(ErrorCode::Unsupported,
+                        "RK3588 Softmax buffer is too large");
+        }
+        Buffer buffer = DeviceAccess::allocate(device, bytes, 0);
+        ProgramAccess::retain(program, buffer);
+        return buffer;
+    };
+
+    const std::vector<ReductionStage> max_stages = make_max_stages(h);
+    const std::vector<ReductionStage> sum_stages = make_stages(h);
+
+    // ---- row max ----------------------------------------------------------
+    Buffer max_current = *job.input;
+    std::uint32_t max_h = h;
+    for (const ReductionStage& stage : max_stages) {
+        Buffer next = alloc_raw(static_cast<std::uint64_t>(c) * stage.h_out * 2u);
+        Pool2dJob pool;
+        pool.input = &max_current;
+        pool.output = &next;
+        pool.h = stage.h_in;
+        pool.w = 1;
+        pool.c = c;
+        pool.kernel_h = 8;
+        pool.kernel_w = 1;
+        pool.stride_h = 8;
+        pool.stride_w = 1;
+        pool.pad_top = 0;
+        pool.pad_bottom = stage.pad_bottom;
+        pool.pad_left = 0;
+        pool.pad_right = 0;
+        pool.mode = PoolMode::Max;
+        encode_pool2d(program, pool);
+        max_current = next;
+        max_h = stage.h_out;
+    }
+    Buffer max_vec = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
+    append_feature_row_to_normal(program, BufferAccess::dma_address(max_current),
+                                 max_h, c, 0, BufferAccess::dma_address(max_vec));
+    Buffer zero_vec = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
+    {
+        std::vector<std::uint16_t> zeros(c, 0u);
+        zero_vec.write(zeros.data(), zeros.size() * 2u);
+    }
+    Buffer neg_max = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
+    {
+        ElementwiseJob sub;
+        sub.input_a = &zero_vec;
+        sub.input_b = &max_vec;
+        sub.output = &neg_max;
+        sub.h = 1;
+        sub.w = 1;
+        sub.c = c;
+        sub.op = ElementwiseOp::Sub;
+        encode_elementwise(program, sub);
+    }
+
+    // ---- shift, scale/2, exp, square -------------------------------------
+    Buffer shifted = alloc_raw(feature_bytes);
+    {
+        ElementwiseJob add;
+        add.input_a = job.input;
+        add.input_b = &neg_max;
+        add.output = &shifted;
+        add.h = h;
+        add.w = 1;
+        add.c = c;
+        add.op = ElementwiseOp::Add;
+        add.broadcast_b = true;
+        encode_elementwise(program, add);
+    }
+    Buffer half_vec = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
+    {
+        const std::uint16_t half = arch::f32_to_f16(job.scale * 0.5f);
+        std::vector<std::uint16_t> values(c, half);
+        half_vec.write(values.data(), values.size() * 2u);
+    }
+    Buffer shifted_half = alloc_raw(feature_bytes);
+    {
+        ElementwiseJob mul;
+        mul.input_a = &shifted;
+        mul.input_b = &half_vec;
+        mul.output = &shifted_half;
+        mul.h = h;
+        mul.w = 1;
+        mul.c = c;
+        mul.op = ElementwiseOp::Mul;
+        mul.broadcast_b = true;
+        encode_elementwise(program, mul);
+    }
+    Buffer exp_half = alloc_raw(feature_bytes);
+    {
+        ActivationJob activation;
+        activation.input = &shifted_half;
+        activation.output = &exp_half;
+        activation.h = h;
+        activation.w = 1;
+        activation.c = c;
+        activation.op = ActivationOp::Exp;
+        encode_activation(program, activation);
+    }
+    Buffer exp_buf = alloc_raw(feature_bytes);
+    {
+        ElementwiseJob square;
+        square.input_a = &exp_half;
+        square.input_b = &exp_half;
+        square.output = &exp_buf;
+        square.h = h;
+        square.w = 1;
+        square.c = c;
+        square.op = ElementwiseOp::Mul;
+        encode_elementwise(program, square);
+    }
+
+    // ---- row sum ----------------------------------------------------------
+    std::vector<float> weights(static_cast<std::size_t>(c) * 9u, 0.0f);
+    for (std::uint32_t ch = 0; ch < c; ++ch) {
+        for (std::uint32_t ky = 0; ky < 3u; ++ky) {
+            weights[(static_cast<std::size_t>(ch) * 3u + ky) * 3u + 1u] = 1.0f;
+        }
+    }
+    const std::vector<std::uint16_t> packed_weights =
+        pack_depthwise_weight_fp16(weights, c, 3);
+    Buffer weight_buf =
+        alloc_raw(static_cast<std::uint64_t>(packed_weights.size()) * 2u);
+    weight_buf.write(packed_weights.data(), packed_weights.size() * 2u);
+
+    Buffer sum_current = exp_buf;
+    std::uint32_t sum_h = h;
+    const std::uint32_t storage_c = align32(c);
+    for (const ReductionStage& stage : sum_stages) {
+        Buffer next = alloc_raw(
+            static_cast<std::uint64_t>(storage_c) * stage.h_out * 2u);
+        Conv2dJob conv;
+        conv.input = &sum_current;
+        conv.weight = &weight_buf;
+        conv.output = &next;
+        conv.h = stage.h_in;
+        conv.w = 1;
+        conv.cin = c;
+        conv.cout = c;
+        conv.kernel = 3;
+        conv.stride = 3;
+        conv.pad_top = 0;
+        conv.pad_bottom = stage.pad_bottom;
+        conv.pad_left = 1;
+        conv.pad_right = 1;
+        conv.depthwise = true;
+        conv.activation = Activation::None;
+        conv.input_layout = FeatureLayout::Aligned;
+        conv.compact_c3 = false;
+        encode_conv2d(program, conv);
+        sum_current = next;
+        sum_h = stage.h_out;
+    }
+    Buffer sum_vec = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
+    append_feature_row_to_normal(program, BufferAccess::dma_address(sum_current),
+                                 sum_h, c, 0, BufferAccess::dma_address(sum_vec));
+
+    // ---- divide -----------------------------------------------------------
+    {
+        ElementwiseJob div;
+        div.input_a = &exp_buf;
+        div.input_b = &sum_vec;
+        div.output = job.output;
+        div.h = h;
+        div.w = 1;
+        div.c = c;
+        div.op = ElementwiseOp::Div;
+        div.broadcast_b = true;
+        encode_elementwise(program, div);
+    }
+}
+
+}  // namespace rknpu::arch::rk3588

@@ -1,6 +1,6 @@
 # 多 SoC 架构与扩展指南
 
-更新日期：2026-12-17。当前实机验证平台是 RK3566；RK3568 共用 RK356x 后端但尚未单独上板验证；RK3588 目前只有 profile/能力骨架，还没有经过硬件验证的编码器。
+更新日期：2026-12-30。当前实机验证平台是 RK3566 与 RK3588（Orange Pi 5 Plus，rknpu 0.9.8）；RK3568 共用 RK356x 后端但尚未单独上板验证。RK3588 已实现并在实机验证：C2=8 host 布局、FP16 MatMul（含 native-A 非 32 倍数补齐）、逐元素 Add/Sub/Mul/Div/Max 与 per-channel 广播、Concat/Split、dense/depthwise/C3 卷积、MaxPool、Upsample、LUT Sigmoid/SiLU/Exp、Softmax、layout 变换、MatMul B 打包及三核并行调度。库通过 `Architecture::conv2d_channel_plan` 与 `Device` 尺寸查询隐藏 SoC 差异，yolo.cpp 的 RKNPU 后端不再包含 SoC 分支。
 
 这份文档说明库内哪些部分与 SoC 无关、哪些部分必须按 SoC 隔离，以及增加新芯片、多 NPU 调度、算子和驱动后端时的落点。
 
@@ -20,7 +20,7 @@
 | 设备与提交 | `src/device.cpp`、`src/program.cpp`、`src/uapi.hpp` | DRM 节点、BO 分配/映射、命令/任务缓冲、提交、失败上下文处理；当前实现厂商 `rknpu` UAPI |
 | SoC 识别 | `src/soc.cpp`、`include/rknpu/capability.hpp` | 从设备树读取 compatible，提供显式覆盖入口 |
 | 架构接口 | `src/arch/machine.hpp`、`src/arch/registry.cpp` | `MachineProfile`、`PcChainSpec`、`Conv2dJob`/`MatMulJob`、`Architecture` 抽象和工厂 |
-| SoC 后端 | `src/arch/rk356x/`、`src/arch/rk3588/` | 寄存器/布局相关的算子编码，RK356x 已实现，RK3588 为占位 |
+| SoC 后端 | `src/arch/rk356x/`、`src/arch/rk3588/` | 寄存器/布局相关的算子编码、布局尺寸查询和卷积通道分块计划；RK356x/RK3588 均已实现主要算子并在实机验证 |
 | 公开算子 API | `src/program_ops.cpp`、`src/ops/` | 校验 Feature/Contiguous tensor 并把公开 `Program` 参数包装为 job，按架构分发；内部入口保留供测试/调试。独立 Sigmoid 通过 `ActivationJob` 分发到 RK356x 的 LUT 编码器 |
 
 RK356x 的卷积编码器现在会为一个逻辑算子生成多条按输入行切分的 band 任务链；Program 仍只负责通用的任务/PC-chain 组装。空间 tiling、权重流式加载、`WEIGHT_REUSE` 和 LUT/转换任务的排列都属于架构后端。
@@ -74,12 +74,12 @@ public:
 | profile | 核心数 | CBUF | PC `amount_scale` | 编码器状态 |
 |---|---:|---:|---:|---|
 | RK3566/RK3568 | 1 | 8 bank × 32 KB | 1 | 已实现并只在 RK3566 上验证 |
-| RK3588 | 3 | 12 bank × 32 KB | 2 | 只有 profile/能力；`encode_*` 报 `Unsupported` |
+| RK3588 | 3 | 12 bank × 32 KB | 2 | C2=8 host 布局、全部已实现算子（实机验证）、三核并行调度、host-weight 卷积自动分块与尺寸查询 |
 | Unknown | 0 | 0 | 1（默认） | 报 `Unsupported` |
 
-RK3588 的 `amount_scale=2`、12 个 CBUF bank 和 3 个核心来自公开资料/目标平台约束，尚未通过本库在 RK3588 上验证。`tests/test_architecture.cpp` 锁定了这些 profile 数值，实现 RK3588 编码器前必须先重新确认。
+RK3588 的 `amount_scale=2`、12 个 CBUF bank 和 3 个核心来自公开资料/目标平台约束；实机 FP16 MatMul 与多核提交已通过，覆盖了 `amount_scale=2` 的 PC 链参数和 3 核 profile。`tests/test_architecture.cpp` 锁定了这些 profile 数值。
 
-### RK3588 的已知差异（来自公开资料，未实机验证）
+### RK3588 的已知差异（来自公开资料与实机验证）
 
 这些差异不应泄漏到通用代码，应只出现在 `src/arch/rk3588/`：
 
@@ -89,7 +89,7 @@ RK3588 的 `amount_scale=2`、12 个 CBUF bank 和 3 个核心来自公开资料
 - PC `PC_REGISTER_AMOUNTS` 使用 128 位对计数（`amount_scale=2`）。这已放在 `PcChainSpec` 中，由 `Program` 通用计算，不写死在编码器里。
 - 3 个核心的提交/任务分配尚未实现，见下一节。
 
-在这些参数和寄存器被 RK3588 实机抓取、重放或对照验证之前，后端只提供 profile，不生成命令。
+当前 RK3588 后端的 host 布局、MatMul、EW、Concat/Split、卷积/池化/上采样/激活、Softmax、layout 变换、MatMul B 打包与三核并行调度均已落地并完成板端验证；yolo.cpp 已端到端验证 YOLOv8/YOLO11/YOLO26 共 9 个模型。具体范围和实机步骤见 [rk3588-port.md](rk3588-port.md)。
 
 ## 5. Program、PC chain 与当前单链限制
 
@@ -99,11 +99,11 @@ RK3588 的 `amount_scale=2`、12 个 CBUF bank 和 3 个核心来自公开资料
 2. 任务之间用 `PcChainSpec` 提供的目标/寄存器地址连接；`PC_REGISTER_AMOUNTS` 按 `amount_scale` 计算。
 3. 命令块按 `chunk_alignment` 对齐，任务描述符记录 `regcmd_addr`。
 4. 提交前对命令缓冲、任务描述符和本程序引用的所有缓冲执行 `MEM_SYNC(0x1)`，把 CPU 侧修改 clean 到设备视图；提交后对引用缓冲执行 `MEM_SYNC(0x2)`，使 CPU 读回看到 NPU 写入。
-5. `submit.core_mask` 使用 profile 的 `default_core_mask`，当前两个 profile 都是 `1`，即只在一个核心上执行。
+5. `submit.core_mask` 对串行任务使用 profile 的 `default_core_mask`（RK3588 为 `1`）；并行任务组按可用核数使用 `0x3` 或 `0x7`，并按驱动的 `subcore_task[]` 布局（1/2 核用槽位 0..1，3 核用槽位 2..4）填写每个核的任务区间。
 6. Job 级提交 flags 由 `ProgramState::job_flags` 决定（默认 PC+ping-pong `0x5`）；RK356x 的 SiLU 融合图需要 PC-only `0x1`，由架构编码器在追加 LUT loader 任务时设置。
 7. 若最后一个任务带有后端标记的 `reset_after_submit`（当前是 RK356x PPU 池化任务），提交成功后会通过驱动的 action flags `6` 执行一次复位。原因是以 PPU 结尾的 job 完成后，下一个非 PPU job 会挂起；同一 job 内 PPU 后接 DPU/卷积任务则不需要该复位。该清理只作用于最后一个任务，属于后端行为，不放进通用算子编码逻辑。
 
-这保证了 RK3566、以及将来 RK3588 的单核路径可以共用同一套 Program 组装代码；但**当前一个 Program 不会把一个算子自动拆到多个 NPU 核心上**。
+这保证了 RK3566、RK3588 的串行路径可以共用同一套 Program 组装代码。RK3588 上带并行组标记的独立任务（当前包括单个 MatMul 的 M tile、concat 的输入段、split 的输出段）会被展开到多个核心；无标记的任务和跨组依赖仍按串行提交屏障执行。
 
 ## 6. 多 NPU 的设计扩展点
 
@@ -113,7 +113,8 @@ RK3588 有 3 个 NPU。多核能力分两层考虑：
 
 - `DeviceInfo::npu_cores` 和 `MachineProfile::cores` 暴露真实核心数。
 - `MachineProfile::default_core_mask` 与 `PcChainSpec` 让通用提交逻辑不硬编码“永远只有一个核心”或“永远使用 core 0”。
-- 测试只在实际支持 RK356x 编码的 SoC 上运行具体算子；RK3588 目前会走 profile 测试或 skip，不会把未实现的编码当成成功。
+- RK3588 的 MatMul（含 1/2/3 核并行及非 32 倍数补齐）、EW、concat/split、Conv/depthwise/C3、MaxPool/Upsample、Softmax、layout 变换和 B 打包有独立的硬件测试；RK356x 算子测试仍按 SoC gate 跳过 RK3588。`test_architecture` 还覆盖两端架构的通道分块计划与尺寸查询。未实现或未通过实机验证的能力不会被测试误报为通过。
+- `Program::submit` 支持“并行组”：同一组内任务互不依赖且写不重叠，可轮询分到多个核心；组与组/串行任务之间有同步提交屏障。`Program::set_core_limit(n)` 可限制并行核数（1 禁用多核）。
 
 ### 6.2 计划的多链执行模型
 
@@ -134,11 +135,11 @@ TaskPlan
 - 公共 `Program` API 保持“追加算子、一次 submit”的语义；submit 等待所有 chain 完成，任一 chain 失败就把当前设备上下文标记为不可用，与现有错误策略一致。
 - 多核调度应是一个独立层，而不是在 `Device` 或每个编码器里散落 `if (cores > 1)`。
 
-这部分**尚未实现**。当前 `Program` 的单链模型和 RK3588 profile 的 `cores=3` 是预留边界，不代表多核加速已经可用。
+当前已实现最小闭环：并行组 + 同步屏障 + 按核拆分 PC 链 + `subcore_task[]` 路由，MatMul M tile、concat 输入段与 split 输出段都是并行组，1/2/3 核已在 RK3588 实机验证。多链（TaskChain）显式计划和跨核同时运行不同算子仍未实现。
 
 ## 7. 驱动/UAPI 边界
 
-当前 `src/device.cpp` 和 `src/program.cpp` 直接实现厂商 `rknpu` 的 DRM UAPI：内存创建/映射、action、40 字节任务描述符、PC-chain submit 等。RK3566 上已实机验证；RK3588 若使用厂商 `rknpu` 驱动，预期可以复用这条设备层路径，但本库尚未在 RK3588 上验证。
+当前 `src/device.cpp` 和 `src/program.cpp` 直接实现厂商 `rknpu` 的 DRM UAPI：内存创建/映射、action、40 字节任务描述符、PC-chain submit 等。RK3566 与 RK3588 均已实机验证；RK3588 复用这条设备层路径，并增加了显式 `subcore_task[]` 路由（三核用槽位 2..4）、C2=8 layout 和三核并行提交。
 
 主线的 `rocket` 驱动是另一套 UAPI，不能假定与当前 `rknpu` 结构相同。若需要支持它，应新增一个驱动后端接口（打开/分配/映射/提交/任务描述符），让 `Device` 依赖抽象的驱动后端；SoC 编码器继续保持与 UAPI 分离。当前 `PcChainSpec` 是硬件 PC 块取指比例相关的参数，放在架构层；如果未来发现它也随驱动变化，应随提交格式一起移到驱动后端。
 
@@ -169,7 +170,7 @@ TaskPlan
 - `Device::allocate` 在建立映射后清零整个 BO，并立即用 `MEM_SYNC(0x3)` clean+invalidate。驱动可能复用未清零页面，而硬件会读取行/原子填充区域；未初始化尾部曾导致任务超时。调用方可以在清零后的缓冲上只写有效数据，但不能依赖未初始化区域的旧值。
 - BO 分配使用 `MachineProfile::mem_alloc_flags` / `mem_core_mask`；RK3566 为 `0x403` / `1`（任务缓冲再加 kernel mapping `0x8`）。这是驱动 UAPI 的缓存/映射属性，放在 profile 而不是算子编码器。
 - `Program::submit` 负责 CPU/NPU cache 一致性：提交前对命令、任务描述符和引用缓冲做 clean（`0x1`），提交后对引用缓冲做 invalidate（`0x2`）。`RknpuMemSync.size` 必须使用请求时的 `user_size`，不能用页对齐后的分配大小，否则驱动报 `EINVAL`。
-- 公开高层 API 的特征张量固定为架构 aligned C2 存储，`Program` 只接受这种特征张量；Contiguous tensor 保留用于权重打包/内部 FP16 MatMul 与原始数据；公开 `Program` 不暴露 FP32 MatMul 输出。权重/bias 仍由调用方通过 `pack_*` 打包成 Buffer。因为高层特征张量只有一种 canonical 布局，算子之间不需要插入 Compact↔Aligned 的设备侧转换；host 边界由 `Device::write_feature/read_feature` 转换。
+- 公开高层 API 的特征张量固定为架构 aligned C2 存储，`Program` 只接受这种特征张量；Contiguous tensor 保留用于权重打包/内部 FP16 MatMul 与原始数据；公开 `Program` 不暴露 FP32 MatMul 输出。低层 `Program::conv2d` 仍接受调用方打包好的权重 Buffer；高层 `Program::conv2d(input, weight_nchw, bias, output, attrs)` 则由库按 `Architecture` 打包权重，并在需要时按 SoC 计划完成输入通道分块、逐块卷积、部分和累加和最终 SiLU。`Device::compact_c3_storage_bytes` / `matmul_b_storage_bytes` 提供布局尺寸查询，调用方不写 SoC 相关公式。因为高层特征张量只有一种 canonical 布局，算子之间不需要插入 Compact↔Aligned 的设备侧转换；host 边界由 `Device::write_feature/read_feature` 转换。
 - 特征布局支持 `FeatureLayout::Compact`（平面 `H*W`）和 `Aligned`（`align4(H*W)`）；RK3566 的 Conv（dense/depthwise）与 Concat/Split 已支持 aligned 输入，其他特征算子使用 aligned。独立 Sigmoid 只接受 aligned Feature tensor，内部使用 DPU-only LUT + FP32→FP16 转换任务，不经过 CPU/PPU。需要空间 band tiling 且平面不是 4 的倍数的形状同样支持：H=W=65、C=32、N=8 已在 compact 和 aligned 输入下通过。此前报告的该形状误差来自测试参考未使用 FP16 舍入后的输入/权重，修正参考后已消除；编码器没有针对平面 4 倍数的限制。
 - 调用方拥有张量内存和生命周期；`Program` 保留对本程序使用缓冲的引用。提交失败后的 `Program`/`Device` 上下文策略保持现有约定：要求重新打开 Device。
 
@@ -179,7 +180,7 @@ TaskPlan
 |---|---|---|---|---|---|---|---|---|---|---|
 | RK3566 | 已验证 | 已验证 | 已验证（M 2..2047） | 已验证（含 bias） | 已验证（含 bias） | 已验证（K3/K5，宽度分带） | 已验证（C2=4 组任务） | 已验证（通道轴拷贝） | 已验证（同形状 Add/Sub/Mul/Div/Max） | 不适用 |
 | RK3568 | 逻辑上共用 RK356x | 已验证（静态） | 共用后端，未单独上板 | 共用后端，未单独上板 | 共用后端，未单独上板 | 共用后端，未单独上板 | 共用后端，未单独上板 | 共用后端，未单独上板 | 共用后端，未单独上板 | 不适用 |
-| RK3588 | 预期可用（厂商 UAPI） | 静态 profile | 未实现 | 未实现 | 未实现 | 未实现（Unsupported） | 未实现（Unsupported） | 未实现（Unsupported） | 未实现（Unsupported） | 未实现 |
+| RK3588 | 已验证 | 已验证 | 已验证（M tiling、normal/native A、1/2/3 核） | 未实现 | 未实现 | 未实现（Unsupported） | 未实现（Unsupported） | 已验证（DPU 纯拷贝，通道段并行） | Add/Sub/Mul/Max 已验证；Div 未实现 | 已实现（MatMul M tile、concat/split 段并行组，实机验证） |
 
 具体算子硬件测试在没有可用设备或检测到尚未支持编码器的 SoC 时会 skip；`architecture` 测试不依赖硬件，用于防止 profile 数值被无意改掉。
 

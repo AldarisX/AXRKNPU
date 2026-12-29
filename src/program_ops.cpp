@@ -4,6 +4,7 @@
 #include "program_internal.hpp"
 #include "access.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -124,23 +125,30 @@ void encode_pool_public(Program& program, const Tensor& input,
     architecture_of(program).encode_pool2d(program, job);
 }
 
-void encode_conv_public(Program& program, const Tensor& input,
-                        const Buffer& weight, const Buffer* bias,
-                        const Tensor& output, const Conv2dAttrs& attrs,
-                        const Tensor* residual = nullptr) {
-    const FeatureDims in = require_feature(input, "conv input");
-    const FeatureDims out = require_feature(output, "conv output");
+struct ConvDimensions {
+    FeatureDims in;
+    FeatureDims out;
+    uint32_t hout = 0;
+    uint32_t wout = 0;
+};
+
+ConvDimensions validate_conv_geometry(const Tensor& input,
+                                      const Tensor& output,
+                                      const Conv2dAttrs& attrs) {
+    ConvDimensions dims;
+    dims.in = require_feature(input, "conv input");
+    dims.out = require_feature(output, "conv output");
     if (attrs.kernel == 0 || attrs.stride == 0) {
         throw Error(ErrorCode::InvalidArgument,
                     "conv kernel and stride must be non-zero");
     }
-    if (attrs.depthwise && out.c != in.c) {
+    if (attrs.depthwise && dims.out.c != dims.in.c) {
         throw Error(ErrorCode::InvalidArgument,
                     "depthwise conv output channels must equal input channels");
     }
-    const uint64_t padded_h = static_cast<uint64_t>(in.h) + attrs.pad_top +
+    const uint64_t padded_h = static_cast<uint64_t>(dims.in.h) + attrs.pad_top +
                              attrs.pad_bottom;
-    const uint64_t padded_w = static_cast<uint64_t>(in.w) + attrs.pad_left +
+    const uint64_t padded_w = static_cast<uint64_t>(dims.in.w) + attrs.pad_left +
                               attrs.pad_right;
     uint64_t hout = 0;
     uint64_t wout = 0;
@@ -149,10 +157,22 @@ void encode_conv_public(Program& program, const Tensor& input,
         throw Error(ErrorCode::InvalidArgument,
                     "conv kernel is larger than the padded input");
     }
-    if (out.h != hout || out.w != wout) {
+    if (dims.out.h != hout || dims.out.w != wout) {
         throw Error(ErrorCode::InvalidArgument,
                     "conv output shape does not match the requested geometry");
     }
+    dims.hout = static_cast<uint32_t>(hout);
+    dims.wout = static_cast<uint32_t>(wout);
+    return dims;
+}
+
+void encode_conv_public(Program& program, const Tensor& input,
+                        const Buffer& weight, const Buffer* bias,
+                        const Tensor& output, const Conv2dAttrs& attrs,
+                        const Tensor* residual = nullptr) {
+    const ConvDimensions dims = validate_conv_geometry(input, output, attrs);
+    const FeatureDims& in = dims.in;
+    const FeatureDims& out = dims.out;
 
     arch::Conv2dJob job;
     job.input = &input.buffer();
@@ -590,6 +610,10 @@ void encode_matmul_public(Program& program, const Tensor& a,
                           bool a_native) {
     std::uint32_t n = 0;
     const std::uint32_t m = matmul_output_m(output, &n);
+    auto state = ProgramAccess::shared_state(program);
+    if (!state || !state->device || !state->device->architecture) {
+        throw Error(ErrorCode::InvalidState, "program has no architecture backend");
+    }
     arch::MatMulJob job;
     job.weight = &native_b;
     job.output = &output.buffer();
@@ -604,7 +628,21 @@ void encode_matmul_public(Program& program, const Tensor& a,
         }
         job.input = &a.buffer();
         job.k = af.c;
-        job.a_storage_stride = (m + 3u) & ~3u;
+        // The Feature tensor's physical plane stride is backend-owned.  Derive
+        // it from the architecture's storage size instead of assuming RK356x's
+        // align4(M) padding: bytes/(2*C) is the pixel stride per C2 group.
+        const std::size_t a_bytes =
+            state->device->architecture->feature_storage_bytes(
+                af.c, m, 1, FeatureLayout::Aligned);
+        const std::uint64_t stride =
+            static_cast<std::uint64_t>(a_bytes) /
+            (static_cast<std::uint64_t>(af.c) * 2u);
+        if (stride == 0 ||
+            stride > std::numeric_limits<std::uint32_t>::max()) {
+            throw Error(ErrorCode::InvalidState,
+                        "matmul native A plane stride is invalid");
+        }
+        job.a_storage_stride = static_cast<std::uint32_t>(stride);
     } else {
         if (!a.valid()) {
             throw Error(ErrorCode::InvalidState, "matmul A tensor is not valid");
@@ -625,10 +663,6 @@ void encode_matmul_public(Program& program, const Tensor& a,
         job.input = &a.buffer();
         job.k = static_cast<std::uint32_t>(dims[1]);
     }
-    auto state = ProgramAccess::shared_state(program);
-    if (!state || !state->device || !state->device->architecture) {
-        throw Error(ErrorCode::InvalidState, "program has no architecture backend");
-    }
     state->device->architecture->encode_matmul(program, job);
 }
 
@@ -648,7 +682,308 @@ Buffer allocate_feature_temp(Program& program, const FeatureDims& dims) {
     return temp;
 }
 
+// Buffer-level SiLU used by Program::silu and by the tiled host-weight conv.
+void encode_silu_buffers(Program& program, const Buffer& input,
+                         const Buffer& output, uint32_t c, uint32_t h,
+                         uint32_t w) {
+    if (c % 16u != 0) {
+        throw Error(ErrorCode::Unsupported, "silu requires C%16==0");
+    }
+    Buffer temp = allocate_feature_temp(program, FeatureDims{c, h, w});
+    arch::ActivationJob sigmoid;
+    sigmoid.input = &input;
+    sigmoid.output = &temp;
+    sigmoid.c = c;
+    sigmoid.h = h;
+    sigmoid.w = w;
+    sigmoid.op = arch::ActivationOp::Sigmoid;
+    architecture_of(program).encode_activation(program, sigmoid);
+    arch::ElementwiseJob mul;
+    mul.input_a = &input;
+    mul.input_b = &temp;
+    mul.output = &output;
+    mul.c = c;
+    mul.h = h;
+    mul.w = w;
+    mul.op = arch::ElementwiseOp::Mul;
+    architecture_of(program).encode_elementwise(program, mul);
+}
+
+void encode_conv_host_public(Program& program, const Tensor& input,
+                             const std::vector<float>& weight_nchw,
+                             const std::vector<float>& bias,
+                             const Tensor& output, const Conv2dAttrs& attrs,
+                             const Tensor* residual = nullptr) {
+    const ConvDimensions dims = validate_conv_geometry(input, output, attrs);
+    const uint32_t c = dims.in.c;
+    const uint32_t n = dims.out.c;
+    const uint32_t k = attrs.kernel;
+    const std::uint64_t taps = static_cast<std::uint64_t>(k) * k;
+    if (c == 0 || n == 0 || taps == 0) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "convolution dimensions must be non-zero");
+    }
+    if (attrs.depthwise) {
+        if (weight_nchw.size() != static_cast<std::size_t>(c) * taps) {
+            throw Error(ErrorCode::InvalidArgument,
+                        "depthwise conv weight size does not match C*K*K");
+        }
+    } else {
+        const std::uint64_t per_output =
+            static_cast<std::uint64_t>(c) * taps;
+        if (weight_nchw.size() % per_output != 0) {
+            throw Error(ErrorCode::InvalidArgument,
+                        "dense conv weight size does not match N*C*K*K");
+        }
+        const std::uint64_t weight_n = weight_nchw.size() / per_output;
+        if (weight_n != n) {
+            throw Error(ErrorCode::InvalidArgument,
+                        "dense conv weight output channels do not match the output tensor");
+        }
+    }
+    if (!bias.empty() && bias.size() != n) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "conv bias size does not match output channels");
+    }
+    auto state = ProgramAccess::shared_state(program);
+    if (!state || !state->device || !state->device->architecture) {
+        throw Error(ErrorCode::InvalidState, "program has no architecture backend");
+    }
+    arch::Architecture& arch = *state->device->architecture;
+    if (attrs.silu_scaled_keep && !attrs.silu_scaled) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "silu_scaled_keep requires silu_scaled=true");
+    }
+    if (attrs.silu_scaled) {
+        if (!attrs.silu) {
+            throw Error(ErrorCode::InvalidArgument,
+                        "scaled SiLU convolution requires silu=true");
+        }
+        if (!arch.supports_scaled_silu()) {
+            throw Error(ErrorCode::Unsupported,
+                        "scaled SiLU convolution is not supported by this SoC");
+        }
+    }
+    if (residual != nullptr) {
+        if (attrs.depthwise) {
+            throw Error(ErrorCode::Unsupported,
+                        "fused conv residual add does not support depthwise convolution");
+        }
+        if ((c != 8u && c % 16u != 0) || n % 8u != 0) {
+            throw Error(ErrorCode::Unsupported,
+                        "fused conv residual add requires C=8/C%16==0 and N%8==0");
+        }
+        if (attrs.silu_scaled) {
+            throw Error(ErrorCode::Unsupported,
+                        "scaled SiLU convolution does not support residual Add");
+        }
+        if (!arch.supports_conv2d_add()) {
+            throw Error(ErrorCode::Unsupported,
+                        "fused conv residual add is not supported by this SoC");
+        }
+        const FeatureDims res = require_feature(*residual, "conv residual");
+        if (res.c != n || res.h != dims.hout || res.w != dims.wout) {
+            throw Error(ErrorCode::InvalidArgument,
+                        "conv residual must have the same shape as the output");
+        }
+    }
+    ProgramAccess::retain(program, input.buffer());
+    ProgramAccess::retain(program, output.buffer());
+
+    auto pack_weights = [&](const std::vector<float>& weights, uint32_t wc,
+                            bool depthwise) {
+        const std::vector<std::uint16_t> packed =
+            depthwise ? arch.pack_depthwise_weight_fp16(weights, wc, k)
+                      : arch.pack_conv_weight_fp16(weights, n, wc, k);
+        if (packed.empty()) {
+            throw Error(ErrorCode::InvalidState,
+                        "conv weight packing produced an empty buffer");
+        }
+        Buffer buffer = detail::DeviceAccess::allocate(
+            state->device, packed.size() * sizeof(std::uint16_t), 0);
+        buffer.write(packed.data(), packed.size() * sizeof(std::uint16_t));
+        ProgramAccess::retain(program, buffer);
+        return buffer;
+    };
+
+    Buffer bias_buffer;
+    const bool has_bias = !bias.empty();
+    if (has_bias) {
+        bias_buffer = detail::DeviceAccess::allocate(
+            state->device, bias.size() * sizeof(float), 0);
+        bias_buffer.write(bias.data(), bias.size() * sizeof(float));
+        ProgramAccess::retain(program, bias_buffer);
+    }
+
+    arch::Conv2dJob plan_job;
+    plan_job.h = dims.in.h;
+    plan_job.w = dims.in.w;
+    plan_job.cin = c;
+    plan_job.cout = n;
+    plan_job.kernel = k;
+    plan_job.stride = attrs.stride;
+    plan_job.pad_top = attrs.pad_top;
+    plan_job.pad_bottom = attrs.pad_bottom;
+    plan_job.pad_left = attrs.pad_left;
+    plan_job.pad_right = attrs.pad_right;
+    plan_job.depthwise = attrs.depthwise;
+    plan_job.activation = attrs.silu ? arch::Activation::SiLU
+                                     : arch::Activation::None;
+    plan_job.input_layout = FeatureLayout::Aligned;
+    plan_job.compact_c3 = false;
+    const arch::Conv2dChannelPlan plan = arch.conv2d_channel_plan(plan_job);
+
+    auto fill_conv_job = [&](arch::Conv2dJob& job, const Buffer& in_buf,
+                             const Buffer& weight_buf, const Buffer& out_buf,
+                             const Buffer* bias_buf, uint32_t cin,
+                             bool activation_silu) {
+        job.input = &in_buf;
+        job.weight = &weight_buf;
+        job.output = &out_buf;
+        job.bias = bias_buf;
+        job.h = dims.in.h;
+        job.w = dims.in.w;
+        job.cin = cin;
+        job.cout = n;
+        job.kernel = k;
+        job.stride = attrs.stride;
+        job.pad_top = attrs.pad_top;
+        job.pad_bottom = attrs.pad_bottom;
+        job.pad_left = attrs.pad_left;
+        job.pad_right = attrs.pad_right;
+        job.depthwise = attrs.depthwise;
+        job.activation = activation_silu ? arch::Activation::SiLU
+                                         : arch::Activation::None;
+        job.silu_scaled = activation_silu && attrs.silu_scaled;
+        job.silu_scaled_keep = activation_silu && attrs.silu_scaled_keep;
+        job.input_layout = FeatureLayout::Aligned;
+        job.compact_c3 = false;
+    };
+
+    if (!plan.required) {
+        Buffer weight_buffer = pack_weights(weight_nchw, c, attrs.depthwise);
+        arch::Conv2dJob job;
+        fill_conv_job(job, input.buffer(), weight_buffer, output.buffer(),
+                      has_bias ? &bias_buffer : nullptr, c, attrs.silu);
+        if (residual != nullptr) job.residual = &residual->buffer();
+        arch.encode_conv2d(program, job);
+        return;
+    }
+    if (attrs.silu_scaled || attrs.silu_scaled_keep) {
+        throw Error(ErrorCode::Unsupported,
+                    "scaled SiLU is not supported together with convolution channel tiling");
+    }
+    if (residual != nullptr) {
+        throw Error(ErrorCode::Unsupported,
+                    "fused conv residual add is not supported together with convolution channel tiling");
+    }
+
+    if (plan.chunks.empty()) {
+        throw Error(ErrorCode::Unsupported,
+                    "architecture requires convolution channel tiling but provided no valid partition");
+    }
+    std::uint64_t chunk_total = 0;
+    for (std::uint32_t cc : plan.chunks) {
+        if (cc == 0) {
+            throw Error(ErrorCode::InvalidState,
+                        "convolution channel tile has zero channels");
+        }
+        chunk_total += cc;
+    }
+    if (chunk_total != c) {
+        throw Error(ErrorCode::InvalidState,
+                    "convolution channel tiles do not sum to the input channels");
+    }
+    if (attrs.silu && n % 16u != 0) {
+        throw Error(ErrorCode::Unsupported,
+                    "tiled convolution SiLU requires C%16==0");
+    }
+
+    std::vector<Buffer> chunk_buffers;
+    chunk_buffers.reserve(plan.chunks.size());
+    for (std::uint32_t cc : plan.chunks) {
+        chunk_buffers.push_back(
+            allocate_feature_temp(program, FeatureDims{cc, dims.in.h, dims.in.w}));
+    }
+    std::vector<const Buffer*> chunk_ptrs;
+    chunk_ptrs.reserve(chunk_buffers.size());
+    for (const Buffer& buffer : chunk_buffers) chunk_ptrs.push_back(&buffer);
+    arch::SplitJob split;
+    split.input = &input.buffer();
+    split.input_channels = c;
+    split.outputs = chunk_ptrs;
+    split.output_channels = plan.chunks;
+    split.h = dims.in.h;
+    split.w = dims.in.w;
+    split.input_layout = FeatureLayout::Aligned;
+    arch.encode_split(program, split);
+
+    auto add_buffers = [&](const Buffer& a, const Buffer& b, const Buffer& out) {
+        arch::ElementwiseJob add;
+        add.input_a = &a;
+        add.input_b = &b;
+        add.output = &out;
+        add.h = dims.hout;
+        add.w = dims.wout;
+        add.c = n;
+        add.op = arch::ElementwiseOp::Add;
+        add.broadcast_b = false;
+        arch.encode_elementwise(program, add);
+    };
+
+    Buffer acc;
+    std::uint32_t c0 = 0;
+    for (std::size_t i = 0; i < plan.chunks.size(); ++i) {
+        const std::uint32_t cc = plan.chunks[i];
+        std::vector<float> slice(static_cast<std::size_t>(n) * cc * taps);
+        for (std::uint32_t nn = 0; nn < n; ++nn) {
+            std::memcpy(&slice[static_cast<std::size_t>(nn) * cc * taps],
+                        &weight_nchw[(static_cast<std::size_t>(nn) * c + c0) * taps],
+                        static_cast<std::size_t>(cc) * taps * sizeof(float));
+        }
+        Buffer weight_buffer = pack_weights(slice, cc, false);
+        Buffer partial = allocate_feature_temp(
+            program, FeatureDims{n, dims.hout, dims.wout});
+        arch::Conv2dJob job;
+        fill_conv_job(job, chunk_buffers[i], weight_buffer, partial,
+                      (i == 0 && has_bias) ? &bias_buffer : nullptr, cc, false);
+        arch.encode_conv2d(program, job);
+        if (i == 0) {
+            acc = partial;
+        } else {
+            const bool last = i + 1 == plan.chunks.size();
+            if (last && !attrs.silu) {
+                add_buffers(acc, partial, output.buffer());
+            } else {
+                Buffer next = allocate_feature_temp(
+                    program, FeatureDims{n, dims.hout, dims.wout});
+                add_buffers(acc, partial, next);
+                acc = next;
+            }
+        }
+        c0 += cc;
+    }
+    if (attrs.silu) {
+        encode_silu_buffers(program, acc, output.buffer(), n, dims.hout,
+                            dims.wout);
+    }
+}
+
 }  // namespace
+
+void Program::conv2d(const Tensor& input, const std::vector<float>& weight_nchw,
+                     const std::vector<float>& bias, const Tensor& output,
+                     const Conv2dAttrs& attrs) {
+    encode_conv_host_public(*this, input, weight_nchw, bias, output, attrs);
+}
+
+void Program::conv2d_add(const Tensor& input,
+                         const std::vector<float>& weight_nchw,
+                         const std::vector<float>& bias, const Tensor& residual,
+                         const Tensor& output, const Conv2dAttrs& attrs) {
+    encode_conv_host_public(*this, input, weight_nchw, bias, output, attrs,
+                            &residual);
+}
 
 void Program::silu(const Tensor& input, const Tensor& output) {
     const FeatureDims in = require_feature(input, "silu input");
@@ -656,24 +991,8 @@ void Program::silu(const Tensor& input, const Tensor& output) {
     if (in.c % 16u != 0) {
         throw Error(ErrorCode::Unsupported, "silu requires C%16==0");
     }
-    Buffer temp = allocate_feature_temp(*this, in);
-    arch::ActivationJob sigmoid;
-    sigmoid.input = &input.buffer();
-    sigmoid.output = &temp;
-    sigmoid.c = in.c;
-    sigmoid.h = in.h;
-    sigmoid.w = in.w;
-    sigmoid.op = arch::ActivationOp::Sigmoid;
-    architecture_of(*this).encode_activation(*this, sigmoid);
-    arch::ElementwiseJob mul;
-    mul.input_a = &input.buffer();
-    mul.input_b = &temp;
-    mul.output = &output.buffer();
-    mul.c = in.c;
-    mul.h = in.h;
-    mul.w = in.w;
-    mul.op = arch::ElementwiseOp::Mul;
-    architecture_of(*this).encode_elementwise(*this, mul);
+    encode_silu_buffers(*this, input.buffer(), output.buffer(), in.c, in.h,
+                        in.w);
 }
 
 void Program::relu(const Tensor& input, const Tensor& output) {

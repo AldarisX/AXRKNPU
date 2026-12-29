@@ -18,4 +18,14 @@ inline int skip_unless_rk356x(const rknpu::Device& device) {
     return 0;
 }
 
+inline int skip_unless_rk3588(const rknpu::Device& device) {
+    const rknpu::DeviceInfo& info = device.info();
+    if (info.soc != rknpu::Soc::Rk3588) {
+        std::printf("skipped: RK3588 test on %s\n",
+                    rknpu::to_string(info.soc));
+        return 77;
+    }
+    return 0;
+}
+
 }  // namespace test_support

@@ -15,6 +15,85 @@ target_link_libraries(test_architecture PRIVATE rknpu)
 target_include_directories(test_architecture PRIVATE ../src)
 add_test(NAME architecture COMMAND test_architecture)
 
+add_executable(test_rk3588_host test_rk3588_host.cpp)
+target_link_libraries(test_rk3588_host PRIVATE rknpu)
+target_include_directories(test_rk3588_host PRIVATE ../src)
+add_test(NAME rk3588_host_layout_regs COMMAND test_rk3588_host)
+set_tests_properties(rk3588_host_layout_regs PROPERTIES
+    LABELS "host"
+    TIMEOUT 20
+)
+
+add_executable(test_rk3588_matmul test_rk3588_matmul.cpp)
+target_link_libraries(test_rk3588_matmul PRIVATE rknpu)
+target_include_directories(test_rk3588_matmul PRIVATE ../src)
+add_test(NAME rk3588_fp16_matmul COMMAND test_rk3588_matmul)
+set_tests_properties(rk3588_fp16_matmul PROPERTIES
+    SKIP_RETURN_CODE 77
+    LABELS "hardware"
+    TIMEOUT 40
+)
+
+add_executable(test_rk3588_pool test_rk3588_pool.cpp)
+target_link_libraries(test_rk3588_pool PRIVATE rknpu)
+target_include_directories(test_rk3588_pool PRIVATE ../src)
+add_test(NAME rk3588_pool_upsample COMMAND test_rk3588_pool)
+set_tests_properties(rk3588_pool_upsample PROPERTIES
+    SKIP_RETURN_CODE 77
+    LABELS "hardware"
+    TIMEOUT 60
+)
+
+add_executable(test_rk3588_softmax test_rk3588_softmax.cpp)
+target_link_libraries(test_rk3588_softmax PRIVATE rknpu)
+target_include_directories(test_rk3588_softmax PRIVATE ../src)
+add_test(NAME rk3588_softmax COMMAND test_rk3588_softmax)
+set_tests_properties(rk3588_softmax PROPERTIES
+    SKIP_RETURN_CODE 77
+    LABELS "hardware"
+    TIMEOUT 120
+)
+
+add_executable(test_rk3588_layout test_rk3588_layout.cpp)
+target_link_libraries(test_rk3588_layout PRIVATE rknpu)
+target_include_directories(test_rk3588_layout PRIVATE ../src)
+add_test(NAME rk3588_layout_transforms COMMAND test_rk3588_layout)
+set_tests_properties(rk3588_layout_transforms PROPERTIES
+    SKIP_RETURN_CODE 77
+    LABELS "hardware"
+    TIMEOUT 120
+)
+
+add_executable(test_rk3588_conv test_rk3588_conv.cpp)
+target_link_libraries(test_rk3588_conv PRIVATE rknpu)
+target_include_directories(test_rk3588_conv PRIVATE ../src)
+add_test(NAME rk3588_conv COMMAND test_rk3588_conv)
+set_tests_properties(rk3588_conv PROPERTIES
+    SKIP_RETURN_CODE 77
+    LABELS "hardware"
+    TIMEOUT 300
+)
+
+add_executable(test_rk3588_copy test_rk3588_copy.cpp)
+target_link_libraries(test_rk3588_copy PRIVATE rknpu)
+target_include_directories(test_rk3588_copy PRIVATE ../src)
+add_test(NAME rk3588_concat_split COMMAND test_rk3588_copy)
+set_tests_properties(rk3588_concat_split PROPERTIES
+    SKIP_RETURN_CODE 77
+    LABELS "hardware"
+    TIMEOUT 40
+)
+
+add_executable(test_rk3588_ew test_rk3588_ew.cpp)
+target_link_libraries(test_rk3588_ew PRIVATE rknpu)
+target_include_directories(test_rk3588_ew PRIVATE ../src)
+add_test(NAME rk3588_fp16_ew COMMAND test_rk3588_ew)
+set_tests_properties(rk3588_fp16_ew PROPERTIES
+    SKIP_RETURN_CODE 77
+    LABELS "hardware"
+    TIMEOUT 40
+)
+
 add_executable(test_fp16_matmul test_fp16_matmul.cpp)
 target_link_libraries(test_fp16_matmul PRIVATE rknpu)
 target_include_directories(test_fp16_matmul PRIVATE ../src)

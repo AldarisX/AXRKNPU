@@ -16,7 +16,8 @@ enum class DType {
 // Plane padding choice for feature tensors. The channel atom size (C2) and
 // the aligned plane size are chosen by the SoC backend. `Compact` stores
 // exactly H*W logical pixels per channel group; `Aligned` pads each plane to
-// the backend's feature alignment (RK356x C2=4: align4(H*W) pixels).
+// the backend's feature alignment (RK356x C2=4: align4(H*W) pixels; RK3588
+// C2=8: no plane tail padding).
 enum class FeatureLayout {
     Compact,
     Aligned,

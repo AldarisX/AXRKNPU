@@ -409,4 +409,37 @@ std::vector<std::uint16_t> pack_conv_weight_c3_fp16(
 }
 
 
+std::size_t compact_c3_storage_bytes(std::uint32_t h, std::uint32_t w) {
+    if (h == 0 || w == 0) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "compact C=3 packing dimensions must be non-zero");
+    }
+    const std::uint64_t row_elements =
+        static_cast<std::uint64_t>((3u * w + 3u) / 4u) * 4u;
+    const std::uint64_t elements =
+        checked_product(h, row_elements, "compact input");
+    const std::uint64_t bytes =
+        checked_product(elements, sizeof(std::uint16_t), "compact input");
+    return static_cast<std::size_t>(bytes);
+}
+
+std::size_t matmul_b_storage_bytes(std::uint32_t n, std::uint32_t k) {
+    if (n == 0 || k == 0) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "MatMul B pack dimensions must be non-zero");
+    }
+    if (k % 16u != 0 || n % 8u != 0) {
+        throw Error(ErrorCode::Unsupported,
+                    "MatMul B pack requires K % 16 == 0 and N % 8 == 0");
+    }
+    if (k > 8192u || n > 8192u) {
+        throw Error(ErrorCode::Unsupported,
+                    "MatMul B pack exceeds the current dimension limit");
+    }
+    const std::uint64_t elements = checked_product(n, k, "MatMul B pack");
+    const std::uint64_t bytes =
+        checked_product(elements, sizeof(std::uint16_t), "MatMul B pack");
+    return static_cast<std::size_t>(bytes);
+}
+
 }  // namespace rknpu::arch::rk356x

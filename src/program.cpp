@@ -6,9 +6,12 @@
 #include "registers.hpp"
 #include "uapi.hpp"
 
+#include <algorithm>
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <string>
 #include <sys/ioctl.h>
@@ -70,6 +73,16 @@ void Program::clear() {
     }
 }
 
+void Program::set_core_limit(std::uint32_t cores) {
+    if (!state_) {
+        throw Error(ErrorCode::InvalidState, "program is not valid");
+    }
+    if (state_->core_limit != cores) {
+        state_->core_limit = cores;
+        state_->generation++;
+    }
+}
+
 void Program::submit() {
     if (!state_ || !state_->device || state_->device->fd < 0) {
         throw Error(ErrorCode::InvalidState, "program is not valid");
@@ -92,154 +105,294 @@ void Program::submit() {
         throw Error(ErrorCode::Unsupported,
                     "architecture command-chain parameters are invalid");
     }
-    std::vector<std::uint64_t> chunk_offsets(state_->tasks.size());
-    std::uint64_t command_bytes = 0;
-    for (std::size_t i = 0; i < state_->tasks.size(); ++i) {
-        chunk_offsets[i] = command_bytes;
-        command_bytes += align_up(task_word_size(state_->tasks[i]) * sizeof(std::uint64_t),
-                                  pc.chunk_alignment);
-    }
-    if (command_bytes == 0 ||
-        command_bytes > std::numeric_limits<std::uint32_t>::max()) {
-        throw Error(ErrorCode::Unsupported, "program command stream is too large");
+    const arch::MachineProfile& profile = device->architecture->profile();
+
+    std::uint32_t max_cores = profile.cores ? profile.cores : 1u;
+    if (state_->core_limit != 0) {
+        max_cores = std::min(max_cores, std::max<std::uint32_t>(1u, state_->core_limit));
     }
 
-    const std::size_t task_bytes =
-        state_->tasks.size() * sizeof(detail::RknpuTask);
-    Buffer commands;
-    Buffer task_descriptors;
-    const bool reuse_commands =
-        state_->cached_commands.valid() && state_->cached_descriptors.valid() &&
-        state_->cached_generation == state_->generation &&
-        state_->cached_command_bytes == command_bytes &&
-        state_->cached_task_count == state_->tasks.size();
-    if (reuse_commands) {
-        commands = state_->cached_commands;
-        task_descriptors = state_->cached_descriptors;
+    // Split the ordered task list into synchronous jobs. Consecutive tasks
+    // without a parallel group form one serial job; a group of mutually
+    // independent tasks may be spread over several cores. A parallel group
+    // with fewer than two tasks is folded into the serial work. Every job is
+    // separated by an ioctl barrier, so dependent operators stay ordered.
+    struct CoreRange {
+        std::uint32_t start = 0;
+        std::uint32_t count = 0;
+    };
+    struct JobSlice {
+        std::vector<std::size_t> order;  // indices into state_->tasks
+        std::vector<CoreRange> ranges;   // one entry per used core
+        std::uint32_t core_mask = 1;
+    };
+
+    std::vector<JobSlice> slices;
+    const std::size_t task_count = state_->tasks.size();
+    if (max_cores <= 1) {
+        JobSlice slice;
+        slice.order.reserve(task_count);
+        for (std::size_t i = 0; i < task_count; ++i) slice.order.push_back(i);
+        slice.ranges.push_back(CoreRange{0, static_cast<std::uint32_t>(task_count)});
+        slice.core_mask = profile.default_core_mask;
+        slices.push_back(std::move(slice));
     } else {
-        commands = detail::DeviceAccess::allocate(device, command_bytes, 0);
-        task_descriptors = detail::DeviceAccess::allocate(device, task_bytes,
-                                                          detail::kMemKernelMapping);
-        state_->cached_commands = commands;
-        state_->cached_descriptors = task_descriptors;
-        state_->cached_generation = state_->generation;
-        state_->cached_command_bytes = command_bytes;
-        state_->cached_task_count = state_->tasks.size();
-    }
-
-    const std::uint64_t command_dma = detail::BufferAccess::dma_address(commands);
-    const std::uint64_t task_dma = detail::BufferAccess::dma_address(task_descriptors);
-    if (command_dma + command_bytes > (std::uint64_t{1} << 32) ||
-        task_dma > std::numeric_limits<std::uint32_t>::max()) {
-        throw Error(ErrorCode::Unsupported,
-                    "submission buffers do not fit the 32-bit command window");
-    }
-
-    // On a cache hit the command stream is already on the device; only rebuild
-    // the task descriptors (the driver may update their status fields).
-    std::vector<std::uint64_t> command_words;
-    if (!reuse_commands)
-        command_words.assign(command_bytes / sizeof(std::uint64_t), 0);
-    std::vector<detail::RknpuTask> descriptors(state_->tasks.size());
-    for (std::size_t i = 0; i < state_->tasks.size(); ++i) {
-        const RawTask& task = state_->tasks[i];
-        if (!reuse_commands) {
-            const std::size_t word_offset = chunk_offsets[i] / sizeof(std::uint64_t);
-            std::memcpy(command_words.data() + word_offset, task.body.data(),
-                        task.body.size() * sizeof(std::uint64_t));
-
-            std::uint64_t* tail =
-                command_words.data() + word_offset + task.body.size();
-            if (i + 1 < state_->tasks.size()) {
-                const std::uint64_t next_address =
-                    command_dma + chunk_offsets[i + 1];
-                const std::uint64_t next_body_words = state_->tasks[i + 1].body.size();
-                const std::uint64_t next_amount =
-                    (next_body_words + kPcTailWords + pc.amount_scale - 1) /
-                        pc.amount_scale -
-                    1;
-                tail[0] = detail::encode_register(
-                    pc.target_pc_reg, pc.reg_pc_base_address,
-                    static_cast<std::uint32_t>(next_address & 0xfffffff0ull));
-                tail[1] = detail::encode_register(
-                    pc.target_pc_reg, pc.reg_pc_register_amounts,
-                    static_cast<std::uint32_t>(next_amount));
-            } else {
-                tail[0] = detail::encode_register(pc.target_nop, 0, 0);
-                tail[1] = detail::encode_register(
-                    pc.target_pc_reg, pc.reg_pc_register_amounts, 0);
+        std::map<std::uint32_t, std::uint32_t> group_sizes;
+        for (const RawTask& task : state_->tasks) {
+            if (task.parallel_group != 0) ++group_sizes[task.parallel_group];
+        }
+        auto is_parallel = [&](std::size_t index) {
+            const std::uint32_t group = state_->tasks[index].parallel_group;
+            if (group == 0) return false;
+            const auto it = group_sizes.find(group);
+            return it != group_sizes.end() && it->second >= 2u;
+        };
+        std::size_t i = 0;
+        while (i < task_count) {
+            if (!is_parallel(i)) {
+                std::size_t j = i;
+                while (j < task_count && !is_parallel(j)) ++j;
+                JobSlice slice;
+                for (std::size_t k = i; k < j; ++k) slice.order.push_back(k);
+                slice.ranges.push_back(
+                    CoreRange{0, static_cast<std::uint32_t>(j - i)});
+                slice.core_mask = profile.default_core_mask;
+                slices.push_back(std::move(slice));
+                i = j;
+                continue;
             }
-            tail[2] = detail::encode_register(pc.target_version, 0, 0);
-            tail[3] = detail::encode_register(pc.target_pc,
-                                              pc.reg_operation_enable,
-                                              task.op_enable);
+            const std::uint32_t group = state_->tasks[i].parallel_group;
+            std::size_t j = i;
+            while (j < task_count &&
+                   state_->tasks[j].parallel_group == group) {
+                ++j;
+            }
+            const std::size_t count = j - i;
+            const std::uint32_t cores = static_cast<std::uint32_t>(
+                std::min<std::size_t>(max_cores, count));
+            JobSlice slice;
+            slice.order.resize(count);
+            std::uint32_t position = 0;
+            for (std::uint32_t core = 0; core < cores; ++core) {
+                const std::uint32_t begin = position;
+                for (std::size_t t = core; t < count; t += cores) {
+                    slice.order[position++] = i + t;
+                }
+                slice.ranges.push_back(CoreRange{begin, position - begin});
+            }
+            slice.core_mask = (std::uint32_t{1} << cores) - 1u;
+            slices.push_back(std::move(slice));
+            i = j;
+        }
+    }
+
+    struct SliceLayout {
+        std::vector<std::uint64_t> chunk_offsets;
+        std::uint64_t command_bytes = 0;
+    };
+    std::vector<SliceLayout> layouts(slices.size());
+    for (std::size_t si = 0; si < slices.size(); ++si) {
+        const JobSlice& slice = slices[si];
+        const std::size_t count = slice.order.size();
+        layouts[si].chunk_offsets.resize(count);
+        std::uint64_t command_bytes = 0;
+        for (std::size_t pos = 0; pos < count; ++pos) {
+            layouts[si].chunk_offsets[pos] = command_bytes;
+            command_bytes += align_up(
+                task_word_size(state_->tasks[slice.order[pos]]) *
+                    sizeof(std::uint64_t),
+                pc.chunk_alignment);
+        }
+        if (command_bytes == 0 ||
+            command_bytes > std::numeric_limits<std::uint32_t>::max()) {
+            throw Error(ErrorCode::Unsupported,
+                        "program command stream is too large");
+        }
+        layouts[si].command_bytes = command_bytes;
+    }
+
+    bool reuse_cache =
+        state_->cached_generation == state_->generation &&
+        state_->cached_slices.size() == slices.size();
+    if (reuse_cache) {
+        for (std::size_t si = 0; si < slices.size(); ++si) {
+            const ProgramState::CachedSlice& cached = state_->cached_slices[si];
+            if (!cached.commands.valid() || !cached.descriptors.valid() ||
+                cached.command_bytes != layouts[si].command_bytes ||
+                cached.task_count != slices[si].order.size()) {
+                reuse_cache = false;
+                break;
+            }
+        }
+    }
+    if (!reuse_cache) {
+        state_->cached_slices.clear();
+        state_->cached_slices.resize(slices.size());
+        state_->cached_generation = state_->generation;
+    }
+
+    for (std::size_t si = 0; si < slices.size(); ++si) {
+        const JobSlice& slice = slices[si];
+        const SliceLayout& layout = layouts[si];
+        const std::size_t count = slice.order.size();
+        ProgramState::CachedSlice& cached = state_->cached_slices[si];
+        if (!reuse_cache) {
+            cached.commands = detail::DeviceAccess::allocate(
+                device, layout.command_bytes, 0);
+            cached.descriptors = detail::DeviceAccess::allocate(
+                device, count * sizeof(detail::RknpuTask),
+                detail::kMemKernelMapping);
+            cached.command_bytes = layout.command_bytes;
+            cached.task_count = count;
+        }
+        Buffer commands = cached.commands;
+        Buffer task_descriptors = cached.descriptors;
+
+        const std::uint64_t command_dma = detail::BufferAccess::dma_address(commands);
+        const std::uint64_t task_dma = detail::BufferAccess::dma_address(task_descriptors);
+        if (command_dma + layout.command_bytes > (std::uint64_t{1} << 32) ||
+            task_dma > std::numeric_limits<std::uint32_t>::max()) {
+            throw Error(ErrorCode::Unsupported,
+                        "submission buffers do not fit the 32-bit command window");
         }
 
-        detail::RknpuTask& descriptor = descriptors[i];
-        descriptor.flags = task.flags;
-        descriptor.op_idx = task.op_idx;
-        descriptor.enable_mask = task.enable_mask;
-        descriptor.int_mask = task.int_mask;
-        descriptor.int_clear = task.int_clear;
-        descriptor.int_status = 0;
-        descriptor.regcfg_amount = static_cast<std::uint32_t>(task.body.size());
-        descriptor.regcfg_offset = 0;
-        descriptor.regcmd_addr = command_dma + chunk_offsets[i];
-    }
+        std::vector<char> range_last(count, 0);
+        for (const CoreRange& range : slice.ranges) {
+            if (range.count > 0) range_last[range.start + range.count - 1] = 1;
+        }
 
-    if (!reuse_commands) {
-        commands.write(command_words.data(),
-                       command_words.size() * sizeof(std::uint64_t));
-    }
-    task_descriptors.write(descriptors.data(),
-                           descriptors.size() * sizeof(detail::RknpuTask));
+        std::vector<std::uint64_t> command_words;
+        if (!reuse_cache) {
+            command_words.assign(layout.command_bytes / sizeof(std::uint64_t), 0);
+        }
+        std::vector<detail::RknpuTask> descriptors(count);
+        for (std::size_t pos = 0; pos < count; ++pos) {
+            const RawTask& task = state_->tasks[slice.order[pos]];
+            const std::size_t word_offset =
+                layout.chunk_offsets[pos] / sizeof(std::uint64_t);
+            if (!reuse_cache) {
+                std::memcpy(command_words.data() + word_offset, task.body.data(),
+                            task.body.size() * sizeof(std::uint64_t));
+                std::uint64_t* tail =
+                    command_words.data() + word_offset + task.body.size();
+                if (!range_last[pos]) {
+                    const RawTask& next_task =
+                        state_->tasks[slice.order[pos + 1]];
+                    const std::uint64_t next_address =
+                        command_dma + layout.chunk_offsets[pos + 1];
+                    const std::uint64_t next_body_words = next_task.body.size();
+                    const std::uint64_t next_amount =
+                        (next_body_words + kPcTailWords + pc.amount_scale - 1) /
+                            pc.amount_scale -
+                        1;
+                    tail[0] = detail::encode_register(
+                        pc.target_pc_reg, pc.reg_pc_base_address,
+                        static_cast<std::uint32_t>(next_address & 0xfffffff0ull));
+                    tail[1] = detail::encode_register(
+                        pc.target_pc_reg, pc.reg_pc_register_amounts,
+                        static_cast<std::uint32_t>(next_amount));
+                } else {
+                    tail[0] = detail::encode_register(pc.target_nop, 0, 0);
+                    tail[1] = detail::encode_register(
+                        pc.target_pc_reg, pc.reg_pc_register_amounts, 0);
+                }
+                tail[2] = detail::encode_register(pc.target_version, 0, 0);
+                tail[3] = detail::encode_register(pc.target_pc,
+                                                  pc.reg_operation_enable,
+                                                  task.op_enable);
+            }
 
-    // Command streams and task descriptors were just written through
-    // Buffer::write(), which cleans their cache lines for the device. Retained
-    // operator buffers are likewise synced by their Buffer::write/read calls,
-    // so there is no per-submit sweep over all weights and activations.
+            detail::RknpuTask& descriptor = descriptors[pos];
+            descriptor.flags = task.flags;
+            descriptor.op_idx = task.op_idx;
+            descriptor.enable_mask = task.enable_mask;
+            descriptor.int_mask = task.int_mask;
+            descriptor.int_clear = task.int_clear;
+            descriptor.int_status = 0;
+            descriptor.regcfg_amount =
+                static_cast<std::uint32_t>(task.body.size());
+            descriptor.regcfg_offset = 0;
+            descriptor.regcmd_addr = command_dma + layout.chunk_offsets[pos];
+        }
 
-    detail::RknpuSubmit submit{};
-    submit.flags = state_->job_flags;
-    submit.timeout = kSubmitTimeoutMs;
-    submit.task_number = static_cast<std::uint32_t>(state_->tasks.size());
-    submit.task_counter = submit.task_number;
-    submit.priority = 1;
-    submit.task_obj_addr = detail::BufferAccess::object_address(task_descriptors);
-    submit.iommu_domain_id = 0;
-    submit.task_base_addr = 0;
-    submit.fence_fd = -1;
-    submit.core_mask = device->architecture->profile().default_core_mask;
+        if (!reuse_cache) {
+            commands.write(command_words.data(),
+                           command_words.size() * sizeof(std::uint64_t));
+        }
+        task_descriptors.write(descriptors.data(),
+                               descriptors.size() * sizeof(detail::RknpuTask));
 
-    errno = 0;
-    if (::ioctl(device->fd, detail::kIoctlSubmit, &submit) != 0) {
-        const int error = errno;
-        device->ioctl_failed = true;
-        device->failure_reason =
-            "submit failed: " + std::string(std::strerror(error));
-        reset_device(device);
-        const ErrorCode code =
-            (error == ETIMEDOUT) ? ErrorCode::Timeout : ErrorCode::DeviceIo;
-        throw Error(code, "RKNPU submit failed: " + std::string(std::strerror(error)));
-    }
+        detail::RknpuSubmit submit{};
+        submit.flags = state_->job_flags;
+        submit.timeout = kSubmitTimeoutMs;
+        submit.task_number = static_cast<std::uint32_t>(count);
+        submit.task_counter = submit.task_number;
+        submit.priority = 1;
+        submit.task_obj_addr =
+            detail::BufferAccess::object_address(task_descriptors);
+        submit.iommu_domain_id = 0;
+        submit.task_base_addr = 0;
+        submit.fence_fd = -1;
+        submit.core_mask = slice.core_mask;
+        if (profile.subcore_task_slots > 0) {
+            const std::uint32_t slots = std::min<std::uint32_t>(
+                profile.subcore_task_slots, 5u);
+            const std::uint32_t used =
+                static_cast<std::uint32_t>(slice.ranges.size());
+            auto set_slot = [&](std::uint32_t slot, const CoreRange& range) {
+                submit.subcore_task[slot] = {range.start, range.count};
+            };
+            if (used == 1) {
+                if (slots > 0) set_slot(0, slice.ranges[0]);
+            } else if (used == 2) {
+                if (slots < 2) {
+                    throw Error(ErrorCode::Unsupported,
+                                "architecture profile lacks subcore slots for two cores");
+                }
+                set_slot(0, slice.ranges[0]);
+                set_slot(1, slice.ranges[1]);
+            } else {
+                if (slots < 5) {
+                    throw Error(ErrorCode::Unsupported,
+                                "architecture profile lacks subcore slots for three cores");
+                }
+                set_slot(2, slice.ranges[0]);
+                set_slot(3, slice.ranges[1]);
+                set_slot(4, slice.ranges[2]);
+            }
+        }
 
-    // A job whose final task is the RK3566 PPU leaves the core in a state
-    // that makes the next job hang until the core is reset. This is harmless
-    // when a non-PPU task follows the PPU in the same job, but a standalone
-    // pooling program needs an explicit reset after the submit completes.
-    if (state_->tasks.back().reset_after_submit) {
-        detail::RknpuAction action{};
-        action.flags = detail::kActionReset;
         errno = 0;
-        if (::ioctl(device->fd, detail::kIoctlAction, &action) != 0) {
+        if (::ioctl(device->fd, detail::kIoctlSubmit, &submit) != 0) {
             const int error = errno;
             device->ioctl_failed = true;
             device->failure_reason =
-                "post-submit cleanup reset failed: " +
-                std::string(std::strerror(error));
-            throw Error(ErrorCode::DeviceIo,
-                        "RKNPU cleanup reset failed: " +
-                            std::string(std::strerror(error)));
+                "submit failed: " + std::string(std::strerror(error));
+            reset_device(device);
+            const ErrorCode code =
+                (error == ETIMEDOUT) ? ErrorCode::Timeout : ErrorCode::DeviceIo;
+            throw Error(code, "RKNPU submit failed: " +
+                                  std::string(std::strerror(error)));
+        }
+
+        // A job whose final task is the RK3566 PPU leaves the core in a state
+        // that makes the next job hang until the core is reset. With multiple
+        // slices (parallel groups + barriers), reset after any slice whose
+        // final task requests it, not only after the whole Program.
+        if (state_->tasks[slice.order.back()].reset_after_submit) {
+            detail::RknpuAction action{};
+            action.flags = detail::kActionReset;
+            errno = 0;
+            if (::ioctl(device->fd, detail::kIoctlAction, &action) != 0) {
+                const int error = errno;
+                device->ioctl_failed = true;
+                device->failure_reason =
+                    "post-submit cleanup reset failed: " +
+                    std::string(std::strerror(error));
+                throw Error(ErrorCode::DeviceIo,
+                            "RKNPU cleanup reset failed: " +
+                                std::string(std::strerror(error)));
+            }
         }
     }
 }

@@ -1,0 +1,319 @@
+#include "arch/rk3588/encoders.hpp"
+
+#include "arch/rk3588/activation_tables.hpp"
+#include "access.hpp"
+#include "program_internal.hpp"
+#include "registers.hpp"
+
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+namespace rknpu::arch::rk3588 {
+
+using namespace rknpu::detail;
+
+namespace {
+
+constexpr std::uint64_t kAddressLimit = std::uint64_t{1} << 32;
+constexpr std::uint32_t kLutEntries = 513u;
+
+std::uint64_t checked_addr(const Buffer& buffer, const char* what) {
+    if (!buffer.valid()) {
+        throw Error(ErrorCode::InvalidState,
+                    std::string("RK3588 ") + what + " buffer is not valid");
+    }
+    const std::uint64_t address = BufferAccess::dma_address(buffer);
+    if (address == 0 || address >= kAddressLimit) {
+        throw Error(ErrorCode::Unsupported,
+                    std::string("RK3588 ") + what +
+                        " buffer is outside the 32-bit command window");
+    }
+    return address;
+}
+
+void require_shape(std::uint32_t c, std::uint32_t h, std::uint32_t w,
+                   const char* what) {
+    if (c == 0 || h == 0 || w == 0) {
+        throw Error(ErrorCode::InvalidArgument,
+                    std::string("RK3588 ") + what +
+                        " dimensions must be non-zero");
+    }
+    if (c % 8u != 0 || c > 4096u) {
+        throw Error(ErrorCode::Unsupported,
+                    std::string("RK3588 ") + what +
+                        " requires C % 8 == 0 and C <= 4096");
+    }
+    if (h > 8192u || w > 8192u) {
+        throw Error(ErrorCode::Unsupported,
+                    std::string("RK3588 ") + what +
+                        " spatial dimensions exceed the 13-bit cube fields");
+    }
+}
+
+RawTask base_task(std::vector<std::uint64_t> body, std::uint32_t mask) {
+    RawTask task;
+    task.body = std::move(body);
+    task.op_idx = 1u;
+    task.enable_mask = mask;
+    task.int_mask = mask == 0x60u ? 0xc00u : 0x300u;
+    task.int_clear = 0x1ffffu;
+    task.op_enable = mask;
+    return task;
+}
+
+std::vector<std::uint64_t> build_sigmoid_body(std::uint64_t input,
+                                              std::uint64_t output,
+                                              std::uint32_t h, std::uint32_t w,
+                                              std::uint32_t c) {
+    const std::uint32_t plane_stride = h * w * 16u;
+    std::vector<std::uint64_t> body;
+    body.reserve(69);
+    auto d = [&](std::uint32_t reg, std::uint32_t value) {
+        body.push_back(encode_register(kTargetDpu, reg, value));
+    };
+    auto r = [&](std::uint32_t reg, std::uint32_t value) {
+        body.push_back(encode_register(kTargetDpuRdma, reg, value));
+    };
+    d(0x4004, 0x30u);
+    r(0x5004, 0x30u);
+    d(0x400c, 0x1e5u);
+    d(0x4010, 0x48000002u);
+    d(0x4014, 0u);
+    d(0x4020, static_cast<std::uint32_t>(output));
+    d(0x4024, plane_stride);
+    d(0x4030, w - 1u);
+    d(0x4034, h - 1u);
+    d(0x4038, 0u);
+    d(0x403c, ((c - 1u) << 16) | (c - 1u));
+    d(0x4040, 0x53u);
+    d(0x4044, 0u);
+    d(0x4048, 0u);
+    d(0x404c, 0u);
+    d(0x4050, 2u);
+    d(0x4054, 0u);
+    d(0x4058, c - 1u);
+    d(0x405c, ((h - 1u) << 16) | (w - 1u));
+    d(0x4060, 0x20040u);
+    d(0x4064, 0x80000000u);
+    d(0x4068, 0x69120000u);
+    d(0x406c, 0u);
+    d(0x4070, 0x300u);
+    d(0x4074, 0u);
+    d(0x4078, 1u);
+    d(0x407c, 0u);
+    d(0x4080, 1u);
+    d(0x4084, 0x10001u);
+    d(0x4088, 0x0000f000u);
+    for (std::uint32_t reg = 0x4090; reg <= 0x40acu; reg += 4u) {
+        d(reg, 0u);
+    }
+    d(0x40c0, plane_stride);
+    d(0x40c4, 0u);
+    d(0x4100, 0u);
+    d(0x4104, 0u);
+    d(0x4108, 0x68u);
+    d(0x410c, 0x50500u);
+    d(0x4110, 0xffffc000u);
+    d(0x4114, 0u);
+    d(0x4118, 0u);
+    d(0x411c, 0x4000u);
+    d(0x4120, 0x5a43u);
+    d(0x4124, 0x16u);
+    d(0x4128, 0u);
+    d(0x412c, 0u);
+    r(0x500c, w - 1u);
+    r(0x5010, h - 1u);
+    r(0x5014, c - 1u);
+    r(0x5018, static_cast<std::uint32_t>(input));
+    r(0x501c, 0u);
+    r(0x5020, 0u);
+    r(0x5028, 0u);
+    r(0x502c, 0u);
+    r(0x5034, 1u);
+    r(0x5038, 0u);
+    r(0x5040, 0u);
+    r(0x5044, 0x17849u);
+    r(0x5048, 0u);
+    r(0x504c, 0u);
+    r(0x5064, 0u);
+    r(0x5068, 0x01010101u);
+    r(0x506c, 0u);
+    return body;
+}
+
+}  // namespace
+
+void append_lut_loader(Program& program, std::uint64_t scratch_address,
+                       const std::uint32_t tables[2][kLutEntries]) {
+    if (scratch_address == 0 || scratch_address >= kAddressLimit) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 LUT loader scratch address is outside the 32-bit window");
+    }
+    std::vector<std::uint64_t> body;
+    body.reserve(69u + 4u + 2u * (1u + kLutEntries));
+    bool patched_dpu = false;
+    bool patched_rdma = false;
+    for (std::uint64_t word : kLutLoaderBody) {
+        if (word == 0) {
+            if (!patched_dpu) {
+                body.push_back(encode_register(kTargetDpu, 0x4020,
+                                               static_cast<std::uint32_t>(
+                                                   scratch_address)));
+                patched_dpu = true;
+            } else if (!patched_rdma) {
+                body.push_back(encode_register(kTargetDpuRdma, 0x5018,
+                                               static_cast<std::uint32_t>(
+                                                   scratch_address)));
+                patched_rdma = true;
+            } else {
+                throw Error(ErrorCode::InvalidState,
+                            "RK3588 LUT loader template has extra placeholders");
+            }
+        } else {
+            body.push_back(word);
+        }
+    }
+    if (!patched_dpu || !patched_rdma) {
+        throw Error(ErrorCode::InvalidState,
+                    "RK3588 LUT loader template is missing address placeholders");
+    }
+    for (std::uint32_t table = 0; table < 2u; ++table) {
+        body.push_back(encode_register(kTargetDpu, 0x4100,
+                                       (2u | table) << 16));
+        for (std::uint32_t i = 0; i < kLutEntries; ++i) {
+            body.push_back(encode_register(kTargetDpu, 0x4104,
+                                           tables[table][i]));
+        }
+    }
+    ProgramAccess::append(program, base_task(std::move(body), 0x18u));
+}
+
+void append_fp32_to_fp16_convert(Program& program,
+                                 const Buffer& intermediate,
+                                 std::uint64_t intermediate_address,
+                                 const Buffer& output,
+                                 std::uint64_t output_address,
+                                 std::uint32_t h, std::uint32_t w,
+                                 std::uint32_t n) {
+    const std::uint64_t plane_stride =
+        static_cast<std::uint64_t>(h) * w * 16u;
+    const std::uint32_t width = w;
+    const std::uint32_t height = h;
+    if (plane_stride * 2u >= kAddressLimit ||
+        intermediate_address + plane_stride >= kAddressLimit) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 FP32->FP16 conversion buffer is outside the 32-bit window");
+    }
+    std::vector<std::uint64_t> body;
+    body.reserve(69);
+    auto d = [&](std::uint32_t reg, std::uint32_t value) {
+        body.push_back(encode_register(kTargetDpu, reg, value));
+    };
+    auto r = [&](std::uint32_t reg, std::uint32_t value) {
+        body.push_back(encode_register(kTargetDpuRdma, reg, value));
+    };
+    d(0x4004, 0xeu);
+    r(0x5004, 0xeu);
+    d(0x400c, 0x800001e5u);
+    d(0x4010, 0x54000005u);
+    d(0x4014, 0u);
+    d(0x4020, static_cast<std::uint32_t>(output_address));
+    d(0x4024, static_cast<std::uint32_t>(plane_stride));
+    d(0x4030, width - 1u);
+    d(0x4034, height - 1u);
+    d(0x4038, 0u);
+    d(0x403c, ((n - 1u) << 16) | (n - 1u));
+    d(0x4040, 0x42u);
+    d(0x4044, 0u);
+    d(0x4048, 0x22cd0000u);
+    d(0x404c, 0u);
+    d(0x4050, 2u);
+    d(0x4054, 0u);
+    d(0x4058, n - 1u);
+    d(0x405c, ((height - 1u) << 16) | (width - 1u));
+    d(0x4060, 0x42u);
+    d(0x4064, 0u);
+    d(0x4068, 0x22cd0000u);
+    d(0x406c, 0u);
+    d(0x4070, 0x383u);
+    d(0x4074, 0u);
+    d(0x4078, 1u);
+    d(0x407c, 0u);
+    d(0x4080, 0u);
+    d(0x4084, 0x10001u);
+    d(0x4088, 0u);
+    for (std::uint32_t reg = 0x4090; reg <= 0x40acu; reg += 4u) {
+        d(reg, 0u);
+    }
+    d(0x40c0, static_cast<std::uint32_t>(plane_stride));
+    d(0x40c4, 0u);
+    for (std::uint32_t reg = 0x4100; reg <= 0x412cu; reg += 4u) {
+        d(reg, 0u);
+    }
+    r(0x500c, width - 1u);
+    r(0x5010, height - 1u);
+    r(0x5014, n - 1u);
+    r(0x5018, static_cast<std::uint32_t>(intermediate_address));
+    r(0x501c, 0u);
+    r(0x5020, 0u);
+    r(0x5028, 0u);
+    r(0x502c, 0u);
+    r(0x5034, 0x4000000cu);
+    r(0x5038, static_cast<std::uint32_t>(intermediate_address + plane_stride));
+    r(0x5040, static_cast<std::uint32_t>(plane_stride * 2u));
+    r(0x5044, 0x2fba9u);
+    r(0x5048, 0u);
+    r(0x504c, static_cast<std::uint32_t>(plane_stride));
+    r(0x5064, 0u);
+    r(0x5068, 0x01010101u);
+    r(0x506c, static_cast<std::uint32_t>(plane_stride));
+
+    ProgramAccess::retain(program, intermediate);
+    ProgramAccess::retain(program, output);
+    ProgramAccess::append(program, base_task(std::move(body), 0x18u));
+}
+
+void encode_activation(Program& program, const ActivationJob& job) {
+    if (job.input == nullptr || job.output == nullptr) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "RK3588 activation buffers are required");
+    }
+    if (job.op != ActivationOp::Sigmoid && job.op != ActivationOp::Exp) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 activation supports Sigmoid and Exp only");
+    }
+    require_shape(job.c, job.h, job.w, "sigmoid");
+    const std::uint64_t bytes =
+        static_cast<std::uint64_t>(job.c) * job.h * job.w * 2u;
+    if (job.input->size_bytes() < bytes || job.output->size_bytes() < bytes) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "RK3588 sigmoid buffer is smaller than its logical feature");
+    }
+    const std::uint64_t input_address =
+        checked_addr(*job.input, "sigmoid input");
+    const std::uint64_t output_address =
+        checked_addr(*job.output, "sigmoid output");
+    if (input_address + bytes > kAddressLimit ||
+        output_address + bytes > kAddressLimit) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 sigmoid buffer is outside the 32-bit command window");
+    }
+    // Programs that touch the DPU LUT use PC-only submission on the vendor
+    // runtime (flags 0x1); pairing the 0x30 S_POINTER values with ping-pong
+    // submission hangs once another task follows the LUT task.
+    ProgramAccess::state(program).job_flags = 1u;
+    // The LUT loader task writes 16 scratch bytes; the sigmoid task
+    // overwrites the whole output afterwards, so the output is a safe scratch.
+    append_lut_loader(program, output_address,
+                      job.op == ActivationOp::Exp ? kExpLut : kSigmoidLut);
+    ProgramAccess::retain(program, *job.input);
+    ProgramAccess::retain(program, *job.output);
+    ProgramAccess::append(
+        program,
+        base_task(build_sigmoid_body(input_address, output_address, job.h,
+                                     job.w, job.c),
+                  0x18u));
+}
+
+}  // namespace rknpu::arch::rk3588
