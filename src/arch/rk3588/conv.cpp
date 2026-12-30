@@ -636,9 +636,19 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     // already fills the cores and is left unchanged.
     const std::uint64_t conv_macs =
         static_cast<std::uint64_t>(job.cin) * job.cout * taps * hout * wout;
+    // Large single-band convolutions get three spatial bands.  In the
+    // 25-50M MAC range only layers whose weights are lighter than half of
+    // their input feature are refined: the small 80x80/40x40 k3 layers,
+    // not the 256->256 1x1 layers whose weight traffic dominates.
+    const bool light_weight_band =
+        plan.bands.size() == 1u &&
+        conv_macs >= 25u * 1000u * 1000u && conv_macs < 50u * 1000u * 1000u &&
+        weight_bytes * 2u <= static_cast<std::uint64_t>(job.cin) * job.h *
+                                  job.w * 2u;
     const bool refine_bands =
         (plan.bands.size() == 1u &&
          conv_macs >= 50u * 1000u * 1000u) ||
+        light_weight_band ||
         (plan.bands.size() == 2u &&
          conv_macs >= 100u * 1000u * 1000u);
     if (!depthwise && !compact_c3 && !dense_channel_tiles &&

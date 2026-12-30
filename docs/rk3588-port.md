@@ -102,8 +102,11 @@
   tile 顺序以改善 3 核轮询均衡；其他层保持单个输出通道 tile。对未做输出
   通道切分的 dense 非 compact 卷积，若原始规划只有 1 个 band 且 MACs
   ≥50M，或只有 2 个 band 且 MACs≥100M，会缩小 `cap_rows` 重新规划出 3 个
-  均衡空间 band，让原本只使用 1–2 个核的大卷积用满三核；搜索不到恰好
-  3 个 band 时保持原规划不变。
+  均衡空间 band，让原本只使用 1–2 个核的大卷积用满三核；在 25–50M MAC
+  区间，只有权重字节数不超过输入特征字节数一半的单 band 卷积按同样方式
+  细分为 3 band（例如 80×80/40×40 的小权重 k3 层），避免 256→256 1×1
+  这类权重带宽主导的层增加全部权重重复读取。搜索不到恰好 3 个 band 时
+  保持原规划不变。
 - RK3588 MaxPool（PPU）与最近邻 2× Upsample（DPU unpooling）（实机验证）：
   MaxPool 支持带 padding 的 k3/k5 等形状，W=20 的 5×5 s1 p2 会拆成两个
   strip 并带 notch；Upsample 支持 `[C][H][W]` 的多通道形状。Upsample 按
@@ -264,7 +267,8 @@ ctest --test-dir build --output-on-failure
   元素）、`c16n16h160` 与 `c16n32h160`（409600 元素，N=16/32）以及
   `c16n16h80`（204800 元素）覆盖了并行 FP32→FP16 转换路径；
   `c64n64h40`（59M MAC、单 band）
-  覆盖了均衡三 band 空间并行路径；`c256n256`（单 band、3 个输出通道
+  覆盖了均衡三 band 空间并行路径；`c16n32h80`（29.5M MAC、单 band、轻权重
+  k3）覆盖了 25–50M 轻权重补充规则；`c256n256`（单 band、3 个输出通道
   tile）与新增的 `dw96_tile_band1`（100×20×96 depthwise、3 个通道 tile）
   覆盖了转换任务并入卷积并行组的路径；`c128n256_s2` 及其
   `c128n256_s2_2core` 变体（2 个空间 band × 3 个通道 tile，3 核与 2 核）
