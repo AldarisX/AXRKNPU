@@ -232,6 +232,7 @@ int main(int argc, char** argv) {
         ok = run_case(device, "dw80_nosilu", 20, 20, 80, 80, 3, 1, 1, true, false, false) && ok;
         ok = run_case(device, "dw80_40", 40, 40, 80, 80, 3, 1, 1, true, true, false) && ok;
         ok = run_case(device, "dw80h80", 80, 80, 80, 80, 3, 1, 1, true, true, false) && ok;
+        ok = run_case(device, "dw96_tile_band1", 100, 20, 96, 96, 3, 1, 1, true, true, false) && ok;
         ok = run_case(device, "c80h80", 80, 80, 80, 80, 3, 1, 1, false, true, false) && ok;
         ok = run_case(device, "c64n64h80", 80, 80, 64, 64, 3, 1, 1, false, true, false) && ok;
         ok = run_case(device, "c64n64h40", 40, 40, 64, 64, 3, 1, 1, false, true, false) && ok;

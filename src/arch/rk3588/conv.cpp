@@ -729,6 +729,13 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     }
     const std::uint32_t weight_banks = kCbufBanks - data_banks;
 
+    struct ConvOutputRegion {
+        std::uint32_t c0;
+        std::uint32_t ct;
+    };
+    std::vector<ConvOutputRegion> conv_regions;
+    bool fuse_convert = false;
+
     auto emit_band_tasks = [&]() {
     for (std::size_t bi = 0; bi < plan.bands.size(); ++bi) {
         const Band& band = plan.bands[bi];
@@ -805,6 +812,9 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
                             in_ptr, weight_ptr, out_ptr, bias_ptr, has_bias,
                             silu, depthwise, compact_c3, hout, wout, grains,
                             entries, cin_task, cout_task);
+            if (fuse_convert) {
+                conv_regions.push_back(ConvOutputRegion{tile.c0, cout_task});
+            }
         }
     }
 
@@ -815,19 +825,39 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
         task_count >= 2 && ProgramAccess::can_begin_parallel(program);
     std::uint32_t lut_cores = 0;
     std::uint64_t lut_scratch = 0;
-    if (can_parallel && silu) {
+    std::uint32_t parallel_cores = 1u;
+    if (can_parallel) {
         const auto device_state = ProgramAccess::state(program).device;
         if (!device_state || !device_state->architecture) {
             throw Error(ErrorCode::InvalidState,
                         "RK3588 convolution program has no architecture backend");
         }
-        lut_cores = std::max<std::uint32_t>(
+        parallel_cores = std::max<std::uint32_t>(
             1u, device_state->architecture->profile().cores);
-        // One distinct slot per core; the loader only touches a tiny dummy
-        // pixel area, so 256 bytes leaves generous alignment padding.
-        lut_scratch = ProgramAccess::lut_scratch_address(
-            program, lut_cores, 256u);
+        const std::uint32_t limit = ProgramAccess::state(program).core_limit;
+        if (limit != 0u) {
+            parallel_cores = std::min(parallel_cores, std::max(1u, limit));
+        }
+        if (silu) {
+            lut_cores = std::max<std::uint32_t>(
+                1u, device_state->architecture->profile().cores);
+            // One distinct slot per core; the loader only touches a tiny dummy
+            // pixel area, so 256 bytes leaves generous alignment padding.
+            lut_scratch = ProgramAccess::lut_scratch_address(
+                program, lut_cores, 256u);
+        }
     }
+    // When every convolution task covers a disjoint output-channel tile of
+    // the full spatial plane, the matching FP32->FP16 conversion task can be
+    // emitted in the same parallel group.  The round-robin task assignment
+    // then puts each tile's conversion on the core that produced that tile,
+    // removing a separate conversion slice and its barrier.  Row-banded
+    // conversions need an unverified register setup and stay separate.
+    fuse_convert = silu && can_parallel && plan.bands.size() == 1u &&
+                   tiles.size() >= 2u && parallel_cores >= 1u &&
+                   task_count % parallel_cores == 0u &&
+                   lut_cores % parallel_cores == 0u &&
+                   job.cout % 8u == 0u;
 
     if (can_parallel) {
         ParallelScope parallel_scope(program);
@@ -843,6 +873,25 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
             }
         }
         emit_band_tasks();
+        if (fuse_convert) {
+            if (conv_regions.size() != task_count) {
+                throw Error(ErrorCode::InvalidState,
+                            "RK3588 convolution region list is incomplete");
+            }
+            for (const ConvOutputRegion& region : conv_regions) {
+                const std::uint64_t intermediate_region =
+                    intermediate_addr +
+                    static_cast<std::uint64_t>(region.c0 / 4u) *
+                        full_plane_stride;
+                const std::uint64_t output_region =
+                    output_addr +
+                    static_cast<std::uint64_t>(region.c0 / 8u) *
+                        full_plane_stride;
+                append_fp32_to_fp16_convert(
+                    program, intermediate, intermediate_region, *job.output,
+                    output_region, hout, wout, region.ct);
+            }
+        }
     } else {
         if (silu) {
             append_lut_loader(program, intermediate_addr, kSiluLut);
@@ -850,7 +899,7 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
         emit_band_tasks();
     }
 
-    if (silu) {
+    if (silu && !fuse_convert) {
         if (convert_tiles.size() >= 2u &&
             ProgramAccess::can_begin_parallel(program)) {
             ParallelScope parallel(program);
