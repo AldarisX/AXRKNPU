@@ -132,6 +132,10 @@ struct LayoutTransformJob {
     const Buffer* normal = nullptr;
     uint32_t c = 0;
     uint32_t t = 0;
+    // FeatureToNormal only: optional normal-row stride in elements. Zero
+    // keeps the default row-major [t][c] layout; a larger stride leaves the
+    // tail of each row untouched so the caller can zero-pad the K dimension.
+    uint32_t normal_row_stride = 0;
     LayoutTransformDirection direction = LayoutTransformDirection::FeatureToNormal;
 };
 

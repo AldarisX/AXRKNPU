@@ -197,7 +197,19 @@ void encode_layout_transform(Program& program, const LayoutTransformJob& job) {
     const Buffer& normal = *job.normal;
     const std::uint64_t feature_bytes =
         static_cast<std::uint64_t>(job.c) * job.t * 2u;
-    const std::uint64_t normal_bytes = feature_bytes;
+    const std::uint32_t row_stride =
+        job.direction == LayoutTransformDirection::FeatureToNormal &&
+                job.normal_row_stride != 0u
+            ? job.normal_row_stride
+            : job.c;
+    if (row_stride < job.c) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 layout normal row stride is smaller than C");
+    }
+    const std::uint64_t normal_bytes =
+        job.direction == LayoutTransformDirection::FeatureToNormal
+            ? static_cast<std::uint64_t>(row_stride) * job.t * 2u
+            : feature_bytes;
     require_at(feature, 0, feature_bytes, "layout feature");
     require_at(normal, 0, normal_bytes, "layout normal");
     const std::uint64_t fbase = checked_base(feature, "layout feature");
@@ -224,7 +236,7 @@ void encode_layout_transform(Program& program, const LayoutTransformJob& job) {
         for (std::uint32_t token = 0; token < t; ++token) {
             RawTask task = make_transfer_task(
                 static_cast<std::uint32_t>(fbase + token * 16u),
-                static_cast<std::uint32_t>(nbase + token * c * 2u),
+                static_cast<std::uint32_t>(nbase + token * row_stride * 2u),
                 1u, 1u, c, 0u, surf_notch,
                 1u, 1u, c, 16u, 0u, 16u);
             ProgramAccess::append(program, std::move(task));
@@ -284,9 +296,14 @@ void encode_feature_transpose(Program& program, const FeatureTransposeJob& job) 
     // Fast path: feature [C][T] -> normal [T][C] -> native B [T][C] ->
     // identity MatMul -> feature [T][C].  The identity uses a native-A
     // feature, so C only needs to satisfy the native-A K%16 rule.
-    Buffer normal_in = DeviceAccess::allocate(state->device, bytes, 0);
     const std::uint32_t cpad = align32(job.c);
     const std::uint32_t tpad = align32(job.t);
+    // Pad the intermediate normal rows to a full 32-element K group so the
+    // native B pack has only full 16x32 blocks (no per-row K-tail copies).
+    // The zeroed allocation supplies the padding columns.
+    const std::uint64_t normal_bytes =
+        static_cast<std::uint64_t>(cpad) * job.t * 2u;
+    Buffer normal_in = DeviceAccess::allocate(state->device, normal_bytes, 0);
     const std::uint64_t b_bytes =
         static_cast<std::uint64_t>(cpad) * tpad * 2u;
     Buffer native_b = DeviceAccess::allocate(state->device, b_bytes, 0);
@@ -306,6 +323,7 @@ void encode_feature_transpose(Program& program, const FeatureTransposeJob& job) 
     f2n.normal = &normal_in;
     f2n.c = job.c;
     f2n.t = job.t;
+    f2n.normal_row_stride = cpad;
     f2n.direction = LayoutTransformDirection::FeatureToNormal;
     encode_layout_transform(program, f2n);
 
@@ -313,7 +331,7 @@ void encode_feature_transpose(Program& program, const FeatureTransposeJob& job) 
     pack.transposed = &normal_in;
     pack.native_b = &native_b;
     pack.n = job.t;
-    pack.k = job.c;
+    pack.k = cpad;
     // Device allocations are zeroed and only valid rows/K prefixes are
     // written, so padding remains zero across resubmits.
     pack.destination_zero_filled = true;

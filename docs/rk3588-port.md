@@ -154,7 +154,9 @@
 - RK3588 Feature↔normal / transpose / MatMul B 打包（实机验证）：
   feature_to_normal 按 token 用 RDMA surface notch 收集 C 个通道；
   normal_to_feature 按 8 通道组用 RDMA line notch 跳过正常行剩余通道；
-  transpose_feature 走 F2N→B 打包→native-A identity MatMul 快路径；
+  transpose_feature 走 F2N→B 打包→native-A identity MatMul 快路径；其内部
+  F2N 把 normal 行步长补齐到 32 的倍数（多出的列保持零），内部 B 打包直接按
+  补齐后的 K 打包，因此只剩完整 16×32 块，不再产生逐行 K 尾小拷贝。
   B 打包按 16×32 块用 line notch 批量搬运（K 尾块逐行写有效前缀并清零块）；
   当只有一个 32 元素 K 组（K=32）时 native 布局与普通 `[N][32]` 行主序一致，
   有效行改用最多两条连续 DPU 拷贝搬运。`Program::pack_matmul_b_transposed`
@@ -304,10 +306,11 @@ ctest --test-dir build --output-on-failure
   行 max 的三核同核链并行路径。
 - `rk3588_layout_transforms`：通过，F2N/N2F 在 C=32/64/400、T=400 上
   0 mismatch；B 打包 `N=400,K=32` 与 `N=64,K=400`（含声明目标已清零的
-  变体）与 host 打包逐 word 一致；transpose `C=64,T=400` 与 `C=400,T=400`
-  均 0 mismatch。后者覆盖 `t=t=400` 大 B 打包的零填充跳过与数据拷贝并行
-  路径，`N=400,K=32` 覆盖 K=32 连续拷贝捷径，`N=64,K=400` 覆盖已清零小包
-  的数据并行路径。
+  变体）与 host 打包逐 word 一致；transpose `C=16,T=64`、`C=64,T=400` 与
+  `C=400,T=400` 均 0 mismatch。`C=400,T=400` 覆盖内部 normal 行步长补齐到
+  32 后的完整块 B 打包，`C=16,T=64` 覆盖 `C` 补齐到 32 的边界，`C=64,T=400`
+  覆盖 `t=t=400` 大 B 打包的零填充跳过与数据拷贝并行路径；`N=400,K=32`
+  覆盖 K=32 连续拷贝捷径，`N=64,K=400` 覆盖已清零小包的数据并行路径。
 - MatMul 新增 `400×32×400` 与 `400×400×64`（native A，非 32 倍数 N/K）
   0 mismatch。
 - `rk3588_int8_conv`：通过，raw INT8→INT32 dense 3×3 stride 1/2 pad 1；覆盖 C/N 为 8/16/48/64/80/256/320/384/512/576、低通道尾部、多 band、320×320 s2 以及会触发权重 bank 张力的 320/384→576@40×40 s2，raw INT32 与 CPU int64 参考 0 mismatch。编码器为每个 task 保证 ≥4 行输入，并为 int8 权重流额外预留一个 CBUF bank；非 RK3588 或缺少设备时跳过。
