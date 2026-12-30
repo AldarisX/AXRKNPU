@@ -14,6 +14,11 @@ void encode_activation(Program& program, const ActivationJob& job);
 // loader (used when several channel bands share one parallel group and all
 // loaders must precede the activation tasks).
 void append_activation_task(Program& program, const ActivationJob& job);
+// Fused parallel SiLU (Sigmoid + Mul) over an FP16 feature. Returns false
+// when the shape or program state does not allow the fused path.
+bool encode_silu(Program& program, const Buffer& input, const Buffer& temp,
+                 const Buffer& output, std::uint32_t c, std::uint32_t h,
+                 std::uint32_t w);
 void encode_pool2d(Program& program, const Pool2dJob& job);
 void encode_upsample(Program& program, const UpsampleJob& job);
 void encode_conv2d(Program& program, const Conv2dJob& job);

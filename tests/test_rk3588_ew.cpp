@@ -120,7 +120,8 @@ bool run_relu_case(Device& device, unsigned h, unsigned w, unsigned c) {
 }
 
 bool run_sigmoid_case(Device& device, const char* name, unsigned h,
-                      unsigned w, unsigned c, bool silu) {
+                      unsigned w, unsigned c, bool silu,
+                      unsigned core_limit = 0) {
     const std::size_t elements = static_cast<std::size_t>(c) * h * w;
     std::vector<float> a(elements);
     for (std::size_t i = 0; i < elements; ++i) {
@@ -132,6 +133,7 @@ bool run_sigmoid_case(Device& device, const char* name, unsigned h,
         {static_cast<int>(c), static_cast<int>(h), static_cast<int>(w)}));
     device.write_feature(ta, a);
     Program program(device);
+    if (core_limit != 0) program.set_core_limit(core_limit);
     if (silu) {
         program.silu(ta, out);
     } else {
@@ -269,6 +271,10 @@ int main(int argc, char** argv) {
         ok = run_sigmoid_case(device, "64x80x80", 80, 80, 64, false) && ok;
         ok = run_sigmoid_case(device, "128x40x40", 40, 40, 128, false) && ok;
         ok = run_sigmoid_case(device, "64x80x80_silu", 80, 80, 64, true) && ok;
+        ok = run_sigmoid_case(device, "64x80x80_silu_2core", 80, 80, 64, true,
+                              2) && ok;
+        ok = run_sigmoid_case(device, "64x80x80_silu_1core", 80, 80, 64, true,
+                              1) && ok;
         if (!ok) return 1;
         std::printf("RK3588 FP16 EW tests: ok\n");
         return 0;

@@ -329,6 +329,110 @@ void append_activation_task(Program& program, const ActivationJob& job) {
     append_activation_impl(program, job, addresses);
 }
 
+bool encode_silu(Program& program, const Buffer& input, const Buffer& temp,
+                 const Buffer& output, std::uint32_t c, std::uint32_t h,
+                 std::uint32_t w) {
+    if (c % 16u != 0u) {
+        return false;
+    }
+    // Validate the full feature buffers first; per-band views are validated
+    // again by append_activation_task and encode_elementwise.
+    ActivationJob full;
+    full.input = &input;
+    full.output = &temp;
+    full.c = c;
+    full.h = h;
+    full.w = w;
+    full.op = ActivationOp::Sigmoid;
+    (void)activation_addresses(full);
+    full.output = &output;
+    (void)activation_addresses(full);
+
+    const ProgramState& state = ProgramAccess::state(program);
+    std::uint32_t cores = 1u;
+    if (state.device && state.device->architecture) {
+        cores = std::max<std::uint32_t>(
+            1u, state.device->architecture->profile().cores);
+        if (state.core_limit != 0u) {
+            cores = std::min(cores, std::max(1u, state.core_limit));
+        }
+    }
+    const std::uint64_t elements =
+        static_cast<std::uint64_t>(c) * h * w;
+    const std::uint32_t units = c / 8u;
+    // To keep each band's Sigmoid and Mul on the same core under the
+    // round-robin task assignment, the band count must equal the core count.
+    if (cores < 2u || cores > 3u || elements < 200u * 1024u || units < cores ||
+        state.active_parallel_group != 0u ||
+        !ProgramAccess::can_begin_parallel(program)) {
+        return false;
+    }
+
+    struct SiluBand {
+        std::uint32_t c0;
+        std::uint32_t ct;
+        Buffer input;
+        Buffer temp;
+        Buffer output;
+    };
+    std::vector<SiluBand> bands;
+    bands.reserve(cores);
+    const std::uint64_t plane_bytes =
+        static_cast<std::uint64_t>(h) * w * 16u;
+    std::uint32_t c0 = 0;
+    for (std::uint32_t i = 0; i < cores; ++i) {
+        const std::uint32_t count =
+            units / cores + (i < units % cores ? 1u : 0u);
+        const std::uint32_t ct = count * 8u;
+        const std::uint64_t offset =
+            static_cast<std::uint64_t>(c0 / 8u) * plane_bytes;
+        const std::uint64_t bytes =
+            static_cast<std::uint64_t>(ct) * h * w * 2u;
+        SiluBand band;
+        band.c0 = c0;
+        band.ct = ct;
+        band.input = DeviceAccess::view(input, offset, bytes);
+        band.temp = DeviceAccess::view(temp, offset, bytes);
+        band.output = DeviceAccess::view(output, offset, bytes);
+        bands.push_back(band);
+        c0 += ct;
+    }
+
+    const std::uint64_t lut_scratch =
+        ProgramAccess::lut_scratch_address(program, cores, 256u);
+    ParallelScope parallel(program);
+    for (std::uint32_t core = 0; core < cores; ++core) {
+        append_lut_loader(
+            program, lut_scratch + static_cast<std::uint64_t>(core) * 256u,
+            kSigmoidLut);
+    }
+    // All Sigmoid tasks precede all Mul tasks, so round-robin assignment puts
+    // each band's Sigmoid and Mul (and its core's LUT loader) in order on the
+    // same core.
+    for (SiluBand& band : bands) {
+        ActivationJob sigmoid;
+        sigmoid.input = &band.input;
+        sigmoid.output = &band.temp;
+        sigmoid.c = band.ct;
+        sigmoid.h = h;
+        sigmoid.w = w;
+        sigmoid.op = ActivationOp::Sigmoid;
+        append_activation_task(program, sigmoid);
+    }
+    for (SiluBand& band : bands) {
+        ElementwiseJob mul;
+        mul.input_a = &band.input;
+        mul.input_b = &band.temp;
+        mul.output = &band.output;
+        mul.c = band.ct;
+        mul.h = h;
+        mul.w = w;
+        mul.op = ElementwiseOp::Mul;
+        encode_elementwise(program, mul);
+    }
+    return true;
+}
+
 void encode_activation(Program& program, const ActivationJob& job) {
     const ActivationAddresses addresses = activation_addresses(job);
     // Programs that touch the DPU LUT use PC-only submission on the vendor

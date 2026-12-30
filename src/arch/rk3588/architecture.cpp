@@ -89,6 +89,11 @@ public:
     }
 
     bool supports_scaled_silu() const override { return false; }
+    bool encode_silu(Program& program, const Buffer& input,
+                     const Buffer& temp, const Buffer& output, uint32_t c,
+                     uint32_t h, uint32_t w) override {
+        return rk3588::encode_silu(program, input, temp, output, c, h, w);
+    }
     bool supports_conv2d_add() const override { return false; }
     bool supports_int8_conv2d() const override { return true; }
     bool matmul_b_as_conv_weight_supported(std::uint32_t k,

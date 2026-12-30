@@ -719,6 +719,10 @@ void encode_silu_buffers(Program& program, const Buffer& input,
         throw Error(ErrorCode::Unsupported, "silu requires C%16==0");
     }
     Buffer temp = allocate_feature_temp(program, FeatureDims{c, h, w});
+    if (architecture_of(program).encode_silu(program, input, temp, output, c,
+                                             h, w)) {
+        return;
+    }
     arch::ActivationJob sigmoid;
     sigmoid.input = &input;
     sigmoid.output = &temp;

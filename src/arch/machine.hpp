@@ -323,6 +323,22 @@ public:
     virtual bool supports_scaled_silu() const { return false; }
     virtual bool supports_conv2d_add() const { return false; }
     virtual bool supports_int8_conv2d() const { return false; }
+    // Optional backend path for y = x * sigmoid(x) over an FP16 feature.
+    // `temp` has the same shape as `output` and is backend scratch. Returns
+    // true when the backend encoded the whole operation; false keeps the
+    // generic Sigmoid + elementwise Mul fallback.
+    virtual bool encode_silu(Program& program, const Buffer& input,
+                             const Buffer& temp, const Buffer& output,
+                             uint32_t c, uint32_t h, uint32_t w) {
+        (void)program;
+        (void)input;
+        (void)temp;
+        (void)output;
+        (void)c;
+        (void)h;
+        (void)w;
+        return false;
+    }
     // True when the native MatMul B layout for [N][K] is also a valid 1x1
     // dense convolution weight layout (so the B buffer can be reused as conv
     // weights without repacking).
