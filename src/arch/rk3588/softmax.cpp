@@ -2,9 +2,9 @@
 // Features.
 //
 // Algorithm (all device-side):
-//   * row max:   chained PPU MaxPool (kernel 3x1, stride 3x1) with neutral
-//                bottom padding so every intermediate height stays a
-//                multiple of four pixels;
+//   * row max:   chained PPU MaxPool, using a 2D H'xW' factorization of H
+//                when it reduces the number of stages (H=400 as 20x20 needs
+//                two 8x8 stages instead of three 1D stages);
 //   * shift:     compact row max -> EW Sub(0, max) -> per-channel broadcast
 //                Add of the negated max;
 //   * exp:       per-channel broadcast Mul by scale/2 (skipped when the
@@ -47,19 +47,122 @@ struct ReductionStage {
     std::uint32_t pad_bottom = 0;
 };
 
-// MaxPool plan: PPU supports arbitrary plane heights (the destination surface
-// stride is explicit), so a kernel of 8 rows with stride 8 needs only 0..7
-// rows of neutral bottom padding.  H=400 becomes 50 -> 7 -> 1.
-std::vector<ReductionStage> make_max_stages(std::uint32_t h) {
-    std::vector<ReductionStage> stages;
+// MaxPool plan. PPU supports arbitrary plane heights and widths, but a width
+// strip covers at most 32 input columns.  A 2D factorization H = H'*W' with
+// W' <= 32 keeps every pool task in one strip while reducing the number of
+// dependent stages (H=400 as 20x20 becomes 3x3 then 1x1 in two stages).  If
+// the 1D plan has no zero padding, a 2D plan that would introduce padding is
+// rejected so the row maximum keeps its exact value; otherwise both plans
+// reduce to max(true_max, 0), which is still a valid softmax shift.
+struct MaxStage {
+    std::uint32_t h_in = 0;
+    std::uint32_t w_in = 0;
+    std::uint32_t h_out = 0;
+    std::uint32_t w_out = 0;
+    std::uint32_t kernel_h = 0;
+    std::uint32_t kernel_w = 0;
+    std::uint32_t stride_h = 0;
+    std::uint32_t stride_w = 0;
+    std::uint32_t pad_bottom = 0;
+    std::uint32_t pad_right = 0;
+};
+
+struct MaxPlan {
+    std::vector<MaxStage> stages;
+};
+
+MaxPlan make_max_plan_1d(std::uint32_t h) {
+    MaxPlan plan;
     std::uint32_t cur_h = h;
     while (cur_h > 1u) {
         const std::uint32_t pad = (8u - (cur_h % 8u)) % 8u;
-        const std::uint32_t out_h = (cur_h + pad) / 8u;
-        stages.push_back(ReductionStage{cur_h, out_h, pad});
-        cur_h = out_h;
+        MaxStage stage;
+        stage.h_in = cur_h;
+        stage.w_in = 1u;
+        stage.h_out = (cur_h + pad) / 8u;
+        stage.w_out = 1u;
+        stage.kernel_h = 8u;
+        stage.kernel_w = 1u;
+        stage.stride_h = 8u;
+        stage.stride_w = 1u;
+        stage.pad_bottom = pad;
+        plan.stages.push_back(stage);
+        cur_h = stage.h_out;
     }
-    return stages;
+    return plan;
+}
+
+bool max_plan_has_padding(const MaxPlan& plan) {
+    for (const MaxStage& stage : plan.stages) {
+        if (stage.pad_bottom != 0u || stage.pad_right != 0u) return true;
+    }
+    return false;
+}
+
+MaxPlan make_max_plan_2d(std::uint32_t fh, std::uint32_t fw) {
+    MaxPlan plan;
+    std::uint32_t cur_h = fh;
+    std::uint32_t cur_w = fw;
+    while (cur_h > 1u || cur_w > 1u) {
+        MaxStage stage;
+        stage.h_in = cur_h;
+        stage.w_in = cur_w;
+        stage.h_out = cur_h;
+        stage.w_out = cur_w;
+        stage.kernel_h = 1u;
+        stage.kernel_w = 1u;
+        stage.stride_h = 1u;
+        stage.stride_w = 1u;
+        if (cur_h > 1u) {
+            stage.pad_bottom = (8u - (cur_h % 8u)) % 8u;
+            stage.h_out = (cur_h + stage.pad_bottom) / 8u;
+            stage.kernel_h = 8u;
+            stage.stride_h = 8u;
+        }
+        if (cur_w > 1u) {
+            stage.pad_right = (8u - (cur_w % 8u)) % 8u;
+            stage.w_out = (cur_w + stage.pad_right) / 8u;
+            stage.kernel_w = 8u;
+            stage.stride_w = 8u;
+        }
+        plan.stages.push_back(stage);
+        cur_h = stage.h_out;
+        cur_w = stage.w_out;
+        if (plan.stages.size() > 16u) break;
+    }
+    return plan;
+}
+
+MaxPlan choose_max_plan(std::uint32_t h) {
+    MaxPlan best = make_max_plan_1d(h);
+    const bool base_padding = max_plan_has_padding(best);
+    const std::size_t base_stages = best.stages.size();
+    auto first_dim_sum = [](const MaxPlan& plan) {
+        return plan.stages.empty()
+                   ? 0u
+                   : plan.stages.front().h_in + plan.stages.front().w_in;
+    };
+    for (std::uint32_t fh = 1u; fh <= h; ++fh) {
+        if (h % fh != 0u) continue;
+        const std::uint32_t fw = h / fh;
+        if (fw > 32u) continue;
+        MaxPlan candidate = make_max_plan_2d(fh, fw);
+        const bool candidate_padding = max_plan_has_padding(candidate);
+        if (candidate.stages.size() >= base_stages) continue;
+        if (!base_padding && candidate_padding) continue;
+        if (candidate.stages.size() < best.stages.size()) {
+            best = std::move(candidate);
+        } else if (candidate.stages.size() == best.stages.size()) {
+            const bool best_padding = max_plan_has_padding(best);
+            if (!candidate_padding && best_padding) {
+                best = std::move(candidate);
+            } else if (candidate_padding == best_padding &&
+                       first_dim_sum(candidate) < first_dim_sum(best)) {
+                best = std::move(candidate);
+            }
+        }
+    }
+    return best;
 }
 
 // Sum plan: the depthwise-conv path requires 4-pixel aligned feature planes,
@@ -156,7 +259,7 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
         return buffer;
     };
 
-    const std::vector<ReductionStage> max_stages = make_max_stages(h);
+    const MaxPlan max_plan = choose_max_plan(h);
     const std::vector<ReductionStage> sum_stages = make_stages(h);
     const std::vector<ChannelBand> channel_bands = make_channel_bands(c);
     const bool parallel_bands = !channel_bands.empty() && h >= 16u;
@@ -170,6 +273,15 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
         const std::uint64_t bytes =
             static_cast<std::uint64_t>(ct) * hh * 2u;
         return DeviceAccess::view(buffer, offset, bytes);
+    };
+    auto feature_view_2d = [](const Buffer& buffer, std::uint32_t c0,
+                              std::uint32_t ct, std::uint32_t hh,
+                              std::uint32_t ww) {
+        const std::uint64_t pixels =
+            static_cast<std::uint64_t>(hh) * ww;
+        return DeviceAccess::view(
+            buffer, static_cast<std::uint64_t>(c0 / 8u) * pixels * 16u,
+            static_cast<std::uint64_t>(ct) * pixels * 2u);
     };
     auto vector_view = [](const Buffer& buffer, std::uint32_t c0,
                           std::uint32_t ct) {
@@ -207,28 +319,28 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
     if (fused_max) {
         ParallelScope parallel(program);
         Buffer max_current = *job.input;
-        for (const ReductionStage& stage : max_stages) {
-            Buffer next =
-                alloc_raw(static_cast<std::uint64_t>(c) * stage.h_out * 2u);
+        for (const MaxStage& stage : max_plan.stages) {
+            Buffer next = alloc_raw(static_cast<std::uint64_t>(c) *
+                                    stage.h_out * stage.w_out * 2u);
             for (const ChannelBand& band : channel_bands) {
-                Buffer input =
-                    feature_view(max_current, band.c0, band.ct, stage.h_in);
-                Buffer output =
-                    feature_view(next, band.c0, band.ct, stage.h_out);
+                Buffer input = feature_view_2d(max_current, band.c0, band.ct,
+                                               stage.h_in, stage.w_in);
+                Buffer output = feature_view_2d(next, band.c0, band.ct,
+                                                stage.h_out, stage.w_out);
                 Pool2dJob pool;
                 pool.input = &input;
                 pool.output = &output;
                 pool.h = stage.h_in;
-                pool.w = 1;
+                pool.w = stage.w_in;
                 pool.c = band.ct;
-                pool.kernel_h = 8;
-                pool.kernel_w = 1;
-                pool.stride_h = 8;
-                pool.stride_w = 1;
+                pool.kernel_h = stage.kernel_h;
+                pool.kernel_w = stage.kernel_w;
+                pool.stride_h = stage.stride_h;
+                pool.stride_w = stage.stride_w;
                 pool.pad_top = 0;
                 pool.pad_bottom = stage.pad_bottom;
                 pool.pad_left = 0;
-                pool.pad_right = 0;
+                pool.pad_right = stage.pad_right;
                 pool.mode = PoolMode::Max;
                 encode_pool2d(program, pool);
             }
@@ -275,23 +387,23 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
         }
     } else {
         Buffer max_current = *job.input;
-        for (const ReductionStage& stage : max_stages) {
-            Buffer next =
-                alloc_raw(static_cast<std::uint64_t>(c) * stage.h_out * 2u);
+        for (const MaxStage& stage : max_plan.stages) {
+            Buffer next = alloc_raw(static_cast<std::uint64_t>(c) *
+                                    stage.h_out * stage.w_out * 2u);
             Pool2dJob pool;
             pool.input = &max_current;
             pool.output = &next;
             pool.h = stage.h_in;
-            pool.w = 1;
+            pool.w = stage.w_in;
             pool.c = c;
-            pool.kernel_h = 8;
-            pool.kernel_w = 1;
-            pool.stride_h = 8;
-            pool.stride_w = 1;
+            pool.kernel_h = stage.kernel_h;
+            pool.kernel_w = stage.kernel_w;
+            pool.stride_h = stage.stride_h;
+            pool.stride_w = stage.stride_w;
             pool.pad_top = 0;
             pool.pad_bottom = stage.pad_bottom;
             pool.pad_left = 0;
-            pool.pad_right = 0;
+            pool.pad_right = stage.pad_right;
             pool.mode = PoolMode::Max;
             encode_pool2d(program, pool);
             max_current = next;

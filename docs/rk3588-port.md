@@ -140,9 +140,11 @@
   （`RDMA 5034=8`、`EW_SURF_STRIDE=16`）实现 Add/Mul/Div/Max，EW_CFG
   清除 multi-pixel 位。广播 Sub 仍保持 `Unsupported`。
 - RK3588 Softmax（实机验证）：`[C][H][1]`（H%4==0）使用 chained PPU
-  MaxPool（kernel 8×1，stride 8×1，中间高度可为任意值，RK3588 PPU 通过
-  显式 surface stride Address，无需 4 像素对齐）、广播 Add/Mul、Exp2 LUT、
-  chained depthwise 5×5 行求和（stride 5、中心列全 1，4 像素对齐）以及广播 Div；
+  MaxPool（中间高度可为任意值，RK3588 PPU 通过显式 surface stride Address，
+  无需 4 像素对齐；H 维可重排为 H'×W' 二维网格，W'≤32 且能减少级数时用 8×8
+  二维 MaxPool，例如 H=400 取 20×20 只需 2 级、H=12/16/20 只需 1 级；否则
+  回退到 8×1 一维链）、广播 Add/Mul、Exp2 LUT、chained depthwise 5×5 行求和
+  （stride 5、中心列全 1，4 像素对齐）以及广播 Div；
   行 max 链最终 H=1 时 Feature 已是紧凑 `[C]` 向量，无需额外 row gather；行求和
   最终 H=4，row0 通过 RDMA surface-notch 收集为紧凑 `[C]` 向量。5×5 归约把
   H=400 的行求和从 6 个 stage 降到 4 个 stage。Exp2 LUT 由抓取的 Q15 Exp 表按
@@ -319,9 +321,9 @@ ctest --test-dir build --output-on-failure
   `20x20x64` 覆盖 Upsample 通道组并行路径。
 - `rk3588_softmax`：通过，C=16/H=4、8、12、20，C=32/H=20/scale=0.5，
   C=400/H=400/scale=0.176777、scale=2 以及 C=400/H=400 的 2 核回退用例，
-  均 0 mismatch；C=400 三核用例覆盖行 max、行求和同核通道带链以及 Exp2 LUT
-  路径，最大误差约 1.5e-5（scale=2 约 9.9e-5）；2 核回退约 1.1e-4；其余约
-  1e-3。
+  均 0 mismatch；C=400 三核用例覆盖行 max（20×20 两级二维 MaxPool）、行求和
+  同核通道带链以及 Exp2 LUT 路径，最大误差约 1.5e-5（scale=2 约 9.9e-5）；
+  2 核回退约 1.1e-4；其余约 1e-3。
 - `rk3588_layout_transforms`：通过，F2N/N2F 在 C=32/64/400、T=400 上
   0 mismatch；B 打包 `N=400,K=32` 与 `N=64,K=400`（含声明目标已清零的
   变体）与 host 打包逐 word 一致；transpose `C=16,T=64`、`C=64,T=400` 与
