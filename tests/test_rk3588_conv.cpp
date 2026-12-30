@@ -237,6 +237,7 @@ int main(int argc, char** argv) {
         ok = run_case(device, "c64n64h40", 40, 40, 64, 64, 3, 1, 1, false, true, false) && ok;
         ok = run_case(device, "c16n16h160", 160, 160, 16, 16, 1, 1, 0, false, true, false) && ok;
         ok = run_case(device, "c16n32h160", 160, 80, 16, 32, 1, 1, 0, false, true, false) && ok;
+        ok = run_case(device, "c16n16h80", 160, 80, 16, 16, 1, 1, 0, false, true, false) && ok;
         ok = run_case(device, "c128n256_s2", 40, 40, 128, 256, 3, 2, 1, false, true, false) && ok;
         ok = run_case(device, "n4", 8, 8, 16, 4, 1, 1, 0, false, false, false) && ok;
         ok = run_case(device, "n8", 8, 8, 16, 8, 3, 1, 1, false, false, false) && ok;

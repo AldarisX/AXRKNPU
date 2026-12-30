@@ -680,7 +680,7 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     std::vector<Tile> convert_tiles;
     if (silu && job.cout >= 16u && job.cout % 8u == 0u &&
         static_cast<std::uint64_t>(job.cout) * hout * wout >=
-            400u * 1024u) {
+            200u * 1024u) {
         const std::uint32_t units = job.cout / 8u;
         const std::uint32_t ntiles = std::min<std::uint32_t>(3u, units);
         if (ntiles >= 2u) {
