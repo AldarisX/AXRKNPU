@@ -54,6 +54,19 @@
   C=16 的门槛为 512000 元素；更小的尺寸保持单任务串行。该路径让
   yolo11s/yolo26s/yolov8s 的高分辨率残差 Add 使用多核，同时避免 C16
   小通道 Add 的并行开销。
+- RKNN Toolkit2 逆向核对（2026-12-30）：在 arm64 上使用 rknn-toolkit2 2.5.0，
+  构造 ONNX 的纯 Conv、Conv+Add、广播 Add 等模型并转换；`.rknn` 中的寄存器
+  命令与 AXRKNPU 的 64-bit `encode_register` 布局一致，可直接解码。确认
+  同形状 EW Add 为 `DPU 0x4070=0x108202c0`，广播 Add 为 `0x8202c0`，
+  同形状 ERDMA 为 `0x5034=0x40000008`、`0x5044=0x17849`（广播模式为
+  `0x5034=8`、`0x5040=16`）。工具链会按高度切 EW 空间带：带高写入
+  `DPU 0x4034/0x405c` 与 `RDMA 0x5010`，指针按行偏移，`0x504c` 是
+  A/MRDMA 的 notch（`(H-band_rows)*W*16`），非广播 B 的 notch 在
+  `0x506c`；Add+Relu 可合成一个 EW 任务（`EW_CFG=0x108200c0`）。Conv+
+  残差 Add 没有被编成 Conv EW 融合：只有残差等于下一 Conv 输入时折叠进
+  权重中心 tap，否则生成独立 EW Add。基于该寄存器依据实现的逐元素空间带
+  并行精度通过，但对当前 YOLO 模型没有稳定收益，因此没有启用，代码仍按
+  通道带并行。
 - Concat/Split（实机验证）：每个通道段一个 DPU 纯拷贝任务（BS/BN/EW
   bypass、ERDMA 禁用、MRDMA 读取），利用 C2=8 平面在通道轴连续的特性，
   按 `channel_offset*H*W*2` 字节偏移写入/读取；多段作为并行组分配到多核。
@@ -75,7 +88,7 @@
   多 band/tile 任务会进入并行组；融合 SiLU 时为每个参与核各复制一条 LUT
   loader（共 3 条，使用独立 scratch 槽），loader 排在同一并行组最前面，
   保证各核先加载 LUT 再执行 band。FP32→FP16 转换在组外执行；当输出元素数
-  达到 512000 且输出通道为 16 的倍数时，转换按 16 通道带拆成最多 3 个
+  达到 409600 且输出通道为 16 的倍数时，转换按 16 通道带拆成最多 3 个
   并行任务，较小输出保持单任务串行。稠密卷积在 `kernel>1`、`N>=128` 且
   空间 band 数不超过 2 时，会把输出通道按 16 通道权重组分到最多 3 个均衡
   tile（权重、bias、FP32/FP16 输出指针按 `c0` 偏移），并按 band 轮转
@@ -224,8 +237,9 @@ ctest --test-dir build --output-on-failure
   k3s1p1 20×20 SiLU）、`c256n256`（256→256 k3s1p1 20×20 SiLU），以及
   host-weight 单块/分块用例 `raw_dense_silu`、`raw_dw_silu`、`raw_tiled_silu`
   （C=256,N=16,H=32,W=72,k3s2，触发 {128,128} 分块）和 `raw_tiled`，均 0
-  mismatch。`c80h80`/`dw80h80`（512000 元素 SiLU 输出）覆盖了并行
-  FP32→FP16 转换路径。`rk3588_conv_parallel` 另验证 64×64×64→64 k3s1p1 SiLU 卷积在
+  mismatch。`c80h80`/`dw80h80`（512000 元素）以及 `c64n64h80`（409600
+  元素）覆盖了并行 FP32→FP16 转换路径。`rk3588_conv_parallel` 另验证
+  64×64×64→64 k3s1p1 SiLU 卷积在
   1 核与 3 核下逐元素差为 0，以及 MaxPool(PPU)→多 band 卷积的串行/并行
   边界无差异。`tests/test_architecture` 同时验证两端的通道分块计划与尺寸查询。
 - `rk3588_pool_upsample`：通过，MaxPool（8×8×32 k5s1p2、20×20×64 k5s1p2、
