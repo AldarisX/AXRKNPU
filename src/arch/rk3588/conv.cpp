@@ -732,6 +732,8 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     struct ConvOutputRegion {
         std::uint32_t c0;
         std::uint32_t ct;
+        std::uint32_t out_start;
+        std::uint32_t out_rows;
     };
     std::vector<ConvOutputRegion> conv_regions;
     bool fuse_convert = false;
@@ -813,7 +815,8 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
                             silu, depthwise, compact_c3, hout, wout, grains,
                             entries, cin_task, cout_task);
             if (fuse_convert) {
-                conv_regions.push_back(ConvOutputRegion{tile.c0, cout_task});
+                conv_regions.push_back(ConvOutputRegion{
+                    tile.c0, cout_task, band.out_start, band.out_rows});
             }
         }
     }
@@ -847,17 +850,19 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
                 program, lut_cores, 256u);
         }
     }
-    // When every convolution task covers a disjoint output-channel tile of
-    // the full spatial plane, the matching FP32->FP16 conversion task can be
-    // emitted in the same parallel group.  The round-robin task assignment
-    // then puts each tile's conversion on the core that produced that tile,
-    // removing a separate conversion slice and its barrier.  Row-banded
-    // conversions need an unverified register setup and stay separate.
-    fuse_convert = silu && can_parallel && plan.bands.size() == 1u &&
-                   tiles.size() >= 2u && parallel_cores >= 1u &&
-                   task_count % parallel_cores == 0u &&
-                   lut_cores % parallel_cores == 0u &&
-                   job.cout % 8u == 0u;
+    // When the convolution tasks divide evenly over the participating cores,
+    // each convolution task's matching FP32->FP16 conversion task lands on
+    // the same core immediately after it.  This also works for spatial row
+    // bands (the conversion task covers exactly the rows of that band) and
+    // for combined band/channel-tile regions, so the matching conversions can
+    // run inside the convolution's own parallel group instead of a separate
+    // barrier slice.  Row-band geometry requires the plane's pixel count to
+    // stay aligned to the hardware's 4-pixel granularity, which holds when
+    // the row width is a multiple of four.
+    const bool band_alignment_ok =
+        plan.bands.size() == 1u || wout % 4u == 0u;
+    fuse_convert = silu && can_parallel && task_count % parallel_cores == 0u &&
+                   band_alignment_ok && job.cout % 8u == 0u;
 
     if (can_parallel) {
         ParallelScope parallel_scope(program);
@@ -879,17 +884,21 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
                             "RK3588 convolution region list is incomplete");
             }
             for (const ConvOutputRegion& region : conv_regions) {
+                const std::uint64_t row_offset =
+                    static_cast<std::uint64_t>(region.out_start) * wout * 16u;
                 const std::uint64_t intermediate_region =
                     intermediate_addr +
                     static_cast<std::uint64_t>(region.c0 / 4u) *
-                        full_plane_stride;
+                        full_plane_stride +
+                    row_offset;
                 const std::uint64_t output_region =
                     output_addr +
                     static_cast<std::uint64_t>(region.c0 / 8u) *
-                        full_plane_stride;
+                        full_plane_stride +
+                    row_offset;
                 append_fp32_to_fp16_convert(
                     program, intermediate, intermediate_region, *job.output,
-                    output_region, hout, wout, region.ct);
+                    output_region, region.out_rows, wout, region.ct, hout);
             }
         }
     } else {

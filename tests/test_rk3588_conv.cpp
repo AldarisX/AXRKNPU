@@ -44,7 +44,7 @@ const char* g_filter = nullptr;
 bool run_case(Device& device, const char* name, unsigned h, unsigned w,
               unsigned cin, unsigned cout, unsigned k, unsigned stride,
               unsigned pad, bool depthwise, bool silu, bool compact_c3,
-              bool host_api = false) {
+              bool host_api = false, unsigned core_limit = 0) {
     if (g_filter != nullptr && std::strcmp(g_filter, name) != 0) return true;
     const unsigned hout = (h + 2 * pad - k) / stride + 1;
     const unsigned wout = (w + 2 * pad - k) / stride + 1;
@@ -92,6 +92,7 @@ bool run_case(Device& device, const char* name, unsigned h, unsigned w,
     attrs.depthwise = depthwise;
     attrs.silu = silu;
     Program program(device);
+    if (core_limit != 0) program.set_core_limit(core_limit);
     if (compact_c3) {
         const auto compact = device.pack_compact_c3_nchw_fp16(in, h, w);
         const std::size_t compact_bytes = device.compact_c3_storage_bytes(h, w);
@@ -240,6 +241,7 @@ int main(int argc, char** argv) {
         ok = run_case(device, "c16n32h160", 160, 80, 16, 32, 1, 1, 0, false, true, false) && ok;
         ok = run_case(device, "c16n16h80", 160, 80, 16, 16, 1, 1, 0, false, true, false) && ok;
         ok = run_case(device, "c128n256_s2", 40, 40, 128, 256, 3, 2, 1, false, true, false) && ok;
+        ok = run_case(device, "c128n256_s2_2core", 40, 40, 128, 256, 3, 2, 1, false, true, false, false, 2) && ok;
         ok = run_case(device, "n4", 8, 8, 16, 4, 1, 1, 0, false, false, false) && ok;
         ok = run_case(device, "n8", 8, 8, 16, 8, 3, 1, 1, false, false, false) && ok;
         ok = run_case(device, "n8_silu", 8, 8, 16, 8, 3, 1, 1, false, true, false) && ok;

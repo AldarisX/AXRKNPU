@@ -32,12 +32,16 @@ Conv2dChannelPlan conv2d_channel_plan(const Conv2dJob& job);
 // Shared DPU helpers.
 void append_lut_loader(Program& program, std::uint64_t scratch_address,
                        const std::uint32_t tables[2][513]);
+// Convert an FP32 [C/4][H][W][4] intermediate to an FP16 [C/8][H][W][8]
+// feature. `plane_rows` is the full plane height when the task covers a
+// spatial row band (`h` then names the band's rows); zero means h is full.
 void append_fp32_to_fp16_convert(Program& program,
                                  const Buffer& intermediate,
                                  std::uint64_t intermediate_address,
                                  const Buffer& output,
                                  std::uint64_t output_address, std::uint32_t h,
-                                 std::uint32_t w, std::uint32_t n);
+                                 std::uint32_t w, std::uint32_t n,
+                                 std::uint32_t plane_rows = 0);
 
 // Device-side FP16 feature copy over [C/8][H*W][8] planes.  Offsets are byte
 // offsets into the feature storage (multiples of 16) and the copied region

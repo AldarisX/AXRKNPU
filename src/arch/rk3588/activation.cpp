@@ -196,16 +196,27 @@ void append_fp32_to_fp16_convert(Program& program,
                                  const Buffer& output,
                                  std::uint64_t output_address,
                                  std::uint32_t h, std::uint32_t w,
-                                 std::uint32_t n) {
+                                 std::uint32_t n, std::uint32_t plane_rows) {
+    const std::uint32_t full_height = plane_rows != 0u ? plane_rows : h;
     const std::uint64_t plane_stride =
+        static_cast<std::uint64_t>(full_height) * w * 16u;
+    // The DPU_RDMA steps input surfaces by the task geometry plus this notch.
+    // For a row band the geometry covers only the band, so the notch must
+    // supply the rest of the two full FP32 planes consumed per FP16 group.
+    const std::uint64_t band_plane =
         static_cast<std::uint64_t>(h) * w * 16u;
-    const std::uint32_t width = w;
-    const std::uint32_t height = h;
-    if (plane_stride * 2u >= kAddressLimit ||
+    if (band_plane > plane_stride) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "RK3588 conversion band is taller than its plane");
+    }
+    const std::uint64_t notch = plane_stride * 2u - band_plane;
+    if (plane_stride * 2u >= kAddressLimit || notch >= kAddressLimit ||
         intermediate_address + plane_stride >= kAddressLimit) {
         throw Error(ErrorCode::Unsupported,
                     "RK3588 FP32->FP16 conversion buffer is outside the 32-bit window");
     }
+    const std::uint32_t width = w;
+    const std::uint32_t height = h;
     std::vector<std::uint64_t> body;
     body.reserve(69);
     auto d = [&](std::uint32_t reg, std::uint32_t value) {
@@ -265,10 +276,10 @@ void append_fp32_to_fp16_convert(Program& program,
     r(0x5040, static_cast<std::uint32_t>(plane_stride * 2u));
     r(0x5044, 0x2fba9u);
     r(0x5048, 0u);
-    r(0x504c, static_cast<std::uint32_t>(plane_stride));
+    r(0x504c, static_cast<std::uint32_t>(notch));
     r(0x5064, 0u);
     r(0x5068, 0x01010101u);
-    r(0x506c, static_cast<std::uint32_t>(plane_stride));
+    r(0x506c, static_cast<std::uint32_t>(notch));
 
     ProgramAccess::retain(program, intermediate);
     ProgramAccess::retain(program, output);
