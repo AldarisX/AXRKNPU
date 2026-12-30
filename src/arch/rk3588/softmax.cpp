@@ -12,11 +12,14 @@
 //                q_scaled path), then an Exp2 LUT activation that directly
 //                returns exp(scale * (x - max)) (LUT range ~6.3 in the
 //                pre-scaled exponent);
-//   * row sum:   chained depthwise 5x5 conv (ones in the centre column,
-//                stride 5, left/right pad 2) with zero bottom padding;
+//   * row sum:   depthwise 5x5 reduction; a 2D H'xW' factorization uses
+//                all-ones 5x5 kernels and reaches a 2x2 output whose pixel 0
+//                holds the sum (H=400 as 20x20 takes two stages), otherwise
+//                the center-column 1D chain is used;
 //   * divide:    compact row sum -> per-channel broadcast Div.
-// The reduced tensors keep all real data in row 0 of a 4-pixel-aligned
-// Feature; a DPU row gather packs row 0 into the compact [C] EW vector.
+// The reduced tensors end in a 1x1 (max) or 2x2 (sum) Feature whose pixel 0
+// holds the result; a DPU row gather packs pixel 0 into the compact [C] EW
+// vector.
 
 #include "arch/rk3588/encoders.hpp"
 
@@ -186,6 +189,109 @@ std::vector<ReductionStage> make_stages(std::uint32_t h) {
         cur_h = out_h;
     }
     return stages;
+}
+
+struct SumStage {
+    std::uint32_t h_in = 0;
+    std::uint32_t w_in = 0;
+    std::uint32_t h_out = 0;
+    std::uint32_t w_out = 0;
+    std::uint32_t pad_top = 0;
+    std::uint32_t pad_bottom = 0;
+    std::uint32_t pad_left = 0;
+    std::uint32_t pad_right = 0;
+};
+
+struct SumPlan {
+    std::uint32_t init_h = 0;
+    std::uint32_t init_w = 0;
+    std::vector<SumStage> stages;
+};
+
+SumPlan make_sum_plan_1d(const std::vector<ReductionStage>& stages,
+                         std::uint32_t h) {
+    SumPlan plan;
+    plan.init_h = h;
+    plan.init_w = 1u;
+    constexpr std::uint32_t kCenter = (kSumKernel - 1u) / 2u;
+    for (const ReductionStage& s : stages) {
+        SumStage st;
+        st.h_in = s.h_in;
+        st.w_in = 1u;
+        st.h_out = s.h_out;
+        st.w_out = 1u;
+        st.pad_bottom = s.pad_bottom;
+        st.pad_left = kCenter;
+        st.pad_right = kCenter;
+        plan.stages.push_back(st);
+    }
+    return plan;
+}
+
+bool make_sum_plan_2d(std::uint32_t fh, std::uint32_t fw, SumPlan& out) {
+    if (fh < 4u || fw == 0u) return false;
+    SumPlan plan;
+    plan.init_h = fh;
+    plan.init_w = fw;
+    std::uint32_t hh = fh;
+    std::uint32_t ww = fw;
+    while (hh > 5u || ww > 5u) {
+        SumStage s;
+        s.h_in = hh;
+        s.w_in = ww;
+        s.pad_bottom = (5u - (hh % 5u)) % 5u;
+        s.pad_right = (5u - (ww % 5u)) % 5u;
+        s.h_out = (hh + s.pad_bottom) / 5u;
+        s.w_out = (ww + s.pad_right) / 5u;
+        if ((s.h_in * s.w_in) % 4u != 0u ||
+            (s.h_out * s.w_out) % 4u != 0u || s.h_out < 4u) {
+            return false;
+        }
+        plan.stages.push_back(s);
+        hh = s.h_out;
+        ww = s.w_out;
+        if (plan.stages.size() > 8u) return false;
+    }
+    if (hh < 4u) return false;
+    SumStage f;
+    f.h_in = hh;
+    f.w_in = ww;
+    f.pad_bottom = 10u - hh;
+    f.pad_right = 10u - ww;
+    f.h_out = 2u;
+    f.w_out = 2u;
+    if ((f.h_in * f.w_in) % 4u != 0u || f.pad_bottom > 15u ||
+        f.pad_right > 15u) {
+        return false;
+    }
+    plan.stages.push_back(f);
+    out = std::move(plan);
+    return true;
+}
+
+bool sum_plan_feasible(const SumPlan& plan, std::uint32_t channels) {
+    if (channels == 0u) return false;
+    for (const SumStage& s : plan.stages) {
+        if (s.h_in < 4u || s.w_in == 0u) return false;
+        if ((s.h_in * s.w_in) % 4u != 0u) return false;
+        if ((s.h_out * s.w_out) % 4u != 0u) return false;
+        if (channels > 32u) {
+            const std::uint64_t weight_bytes =
+                static_cast<std::uint64_t>(channels) * kSumKernel *
+                kSumKernel * 2u;
+            const std::uint32_t weight_banks = std::min<std::uint32_t>(
+                3u, std::max<std::uint32_t>(
+                        1u, static_cast<std::uint32_t>(
+                                (weight_bytes + 32767u) / 32768u)));
+            const std::uint64_t row_bytes =
+                static_cast<std::uint64_t>(s.w_in) * channels * 2u;
+            const std::uint64_t cap_rows =
+                static_cast<std::uint64_t>(12u - weight_banks) * 32768u /
+                row_bytes;
+            if (static_cast<std::uint64_t>(s.h_in) > cap_rows) return false;
+        }
+    }
+    return true;
 }
 
 struct ChannelBand {
@@ -543,46 +649,83 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
     // ---- row sum ----------------------------------------------------------
     constexpr std::uint32_t kKernel = kSumKernel;
     constexpr std::uint32_t kCenter = (kKernel - 1u) / 2u;
-    std::vector<float> weights(
-        static_cast<std::size_t>(c) * kKernel * kKernel, 0.0f);
-    for (std::uint32_t ch = 0; ch < c; ++ch) {
-        for (std::uint32_t ky = 0; ky < kKernel; ++ky) {
-            weights[(static_cast<std::size_t>(ch) * kKernel + ky) * kKernel +
-                    kCenter] = 1.0f;
-        }
-    }
-    // A depthwise band can chain its row-sum stages on one core just like the
-    // per-band max chain.  Each band's stage stays a single depthwise task
-    // when the full band height fits one spatial band.  The compact per-channel
-    // sum vector is then filled by one row gather per band.
-    bool sum_bands_feasible =
+
+    const SumPlan sum_plan_1d = make_sum_plan_1d(sum_stages, h);
+    const bool band_fusion_eligible =
         parallel_bands && effective_cores == 3u && channel_bands.size() == 3u &&
         ProgramAccess::state(program).active_parallel_group == 0u;
-    if (sum_bands_feasible) {
+    SumPlan fused_plan;
+    bool fused_plan_two_d = false;
+    bool fused_plan_available = false;
+    if (band_fusion_eligible) {
+        bool plan_1d_ok = true;
         for (const ChannelBand& band : channel_bands) {
-            if (band.ct <= 32u) continue;
-            const std::uint64_t band_weight_bytes =
-                static_cast<std::uint64_t>(band.ct) * kKernel * kKernel * 2u;
-            const std::uint32_t weight_banks = std::min<std::uint32_t>(
-                3u, std::max<std::uint32_t>(
-                        1u, static_cast<std::uint32_t>(
-                                (band_weight_bytes + 32767u) / 32768u)));
-            const std::uint64_t row_bytes =
-                static_cast<std::uint64_t>(band.ct) * 2u;
-            const std::uint64_t cap_rows =
-                static_cast<std::uint64_t>(12u - weight_banks) * 32768u /
-                row_bytes;
-            if (static_cast<std::uint64_t>(h) > cap_rows) {
-                sum_bands_feasible = false;
+            if (!sum_plan_feasible(sum_plan_1d, band.ct)) {
+                plan_1d_ok = false;
                 break;
+            }
+        }
+        if (plan_1d_ok) {
+            fused_plan = sum_plan_1d;
+            fused_plan_available = true;
+        }
+        auto plan_cost = [](const SumPlan& plan) {
+            std::uint64_t total = 0;
+            for (const SumStage& s : plan.stages) {
+                total += static_cast<std::uint64_t>(s.h_out) * s.w_out;
+            }
+            return total;
+        };
+        for (std::uint32_t fh = 4u; fh <= h; ++fh) {
+            if (h % fh != 0u) continue;
+            const std::uint32_t fw = h / fh;
+            SumPlan candidate;
+            if (!make_sum_plan_2d(fh, fw, candidate)) continue;
+            bool ok = true;
+            for (const ChannelBand& band : channel_bands) {
+                if (!sum_plan_feasible(candidate, band.ct)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            if (!fused_plan_available ||
+                candidate.stages.size() < fused_plan.stages.size() ||
+                (fused_plan_two_d &&
+                 candidate.stages.size() == fused_plan.stages.size() &&
+                 plan_cost(candidate) < plan_cost(fused_plan))) {
+                fused_plan = std::move(candidate);
+                fused_plan_available = true;
+                fused_plan_two_d = true;
             }
         }
     }
     const bool fused_sum =
-        sum_bands_feasible && ProgramAccess::can_begin_parallel(program);
+        fused_plan_available && ProgramAccess::can_begin_parallel(program);
+    const bool two_d_sum = fused_sum && fused_plan_two_d;
+
+    std::vector<float> weights(
+        static_cast<std::size_t>(c) * kKernel * kKernel, 0.0f);
+    for (std::uint32_t ch = 0; ch < c; ++ch) {
+        if (two_d_sum) {
+            for (std::uint32_t ky = 0; ky < kKernel; ++ky) {
+                for (std::uint32_t kx = 0; kx < kKernel; ++kx) {
+                    weights[(static_cast<std::size_t>(ch) * kKernel + ky) *
+                                kKernel +
+                            kx] = 1.0f;
+                }
+            }
+        } else {
+            for (std::uint32_t ky = 0; ky < kKernel; ++ky) {
+                weights[(static_cast<std::size_t>(ch) * kKernel + ky) *
+                            kKernel +
+                        kCenter] = 1.0f;
+            }
+        }
+    }
     Buffer sum_vec = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
     ProgramAccess::retain(program, sum_vec);
-    std::uint32_t sum_h = h;
+    std::uint32_t sum_h = 0;
 
     if (fused_sum) {
         std::vector<Buffer> band_weights;
@@ -591,10 +734,12 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
             std::vector<float> band_w(
                 static_cast<std::size_t>(band.ct) * kKernel * kKernel, 0.0f);
             for (std::uint32_t ch = 0; ch < band.ct; ++ch) {
-                for (std::uint32_t ky = 0; ky < kKernel; ++ky) {
-                    band_w[(static_cast<std::size_t>(ch) * kKernel + ky) *
-                               kKernel +
-                           kCenter] = 1.0f;
+                const std::size_t src =
+                    static_cast<std::size_t>(band.c0 + ch) * kKernel * kKernel;
+                const std::size_t dst =
+                    static_cast<std::size_t>(ch) * kKernel * kKernel;
+                for (std::uint32_t t = 0; t < kKernel * kKernel; ++t) {
+                    band_w[dst + t] = weights[src + t];
                 }
             }
             const std::vector<std::uint16_t> packed =
@@ -607,29 +752,31 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
         std::vector<Buffer> band_current;
         band_current.reserve(channel_bands.size());
         for (const ChannelBand& band : channel_bands) {
-            band_current.push_back(feature_view(exp_buf, band.c0, band.ct, h));
+            band_current.push_back(feature_view_2d(
+                exp_buf, band.c0, band.ct, fused_plan.init_h,
+                fused_plan.init_w));
         }
         ParallelScope parallel(program);
-        for (const ReductionStage& stage : sum_stages) {
+        for (const SumStage& stage : fused_plan.stages) {
             for (std::size_t i = 0; i < channel_bands.size(); ++i) {
                 const ChannelBand& band = channel_bands[i];
                 Buffer next = alloc_raw(
                     static_cast<std::uint64_t>(align32(band.ct)) *
-                    stage.h_out * 2u);
+                    stage.h_out * stage.w_out * 2u);
                 Conv2dJob conv;
                 conv.input = &band_current[i];
                 conv.weight = &band_weights[i];
                 conv.output = &next;
                 conv.h = stage.h_in;
-                conv.w = 1;
+                conv.w = stage.w_in;
                 conv.cin = band.ct;
                 conv.cout = band.ct;
                 conv.kernel = kKernel;
                 conv.stride = kKernel;
-                conv.pad_top = 0;
+                conv.pad_top = stage.pad_top;
                 conv.pad_bottom = stage.pad_bottom;
-                conv.pad_left = kCenter;
-                conv.pad_right = kCenter;
+                conv.pad_left = stage.pad_left;
+                conv.pad_right = stage.pad_right;
                 conv.depthwise = true;
                 conv.activation = Activation::None;
                 conv.input_layout = FeatureLayout::Aligned;
@@ -638,12 +785,13 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
                 band_current[i] = next;
             }
         }
-        sum_h = sum_stages.back().h_out;
+        const std::uint32_t sum_pixels =
+            fused_plan.stages.back().h_out * fused_plan.stages.back().w_out;
         for (std::size_t i = 0; i < channel_bands.size(); ++i) {
             const ChannelBand& band = channel_bands[i];
             append_feature_row_to_normal(
-                program, BufferAccess::dma_address(band_current[i]), sum_h,
-                band.ct, 0,
+                program, BufferAccess::dma_address(band_current[i]),
+                sum_pixels, band.ct, 0,
                 BufferAccess::dma_address(sum_vec) +
                     static_cast<std::uint64_t>(band.c0) * 2u);
         }

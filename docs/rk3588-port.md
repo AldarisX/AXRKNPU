@@ -143,14 +143,16 @@
   MaxPool（中间高度可为任意值，RK3588 PPU 通过显式 surface stride Address，
   无需 4 像素对齐；H 维可重排为 H'×W' 二维网格，W'≤32 且能减少级数时用 8×8
   二维 MaxPool，例如 H=400 取 20×20 只需 2 级、H=12/16/20 只需 1 级；否则
-  回退到 8×1 一维链）、广播 Add/Mul、Exp2 LUT、chained depthwise 5×5 行求和
-  （stride 5、中心列全 1，4 像素对齐）以及广播 Div；
-  行 max 链最终 H=1 时 Feature 已是紧凑 `[C]` 向量，无需额外 row gather；行求和
-  最终 H=4，row0 通过 RDMA surface-notch 收集为紧凑 `[C]` 向量。5×5 归约把
-  H=400 的行求和从 6 个 stage 降到 4 个 stage。Exp2 LUT 由抓取的 Q15 Exp 表按
-  节点平方生成 `exp(2*u)`（与 RK3566 exp2_lut 逐项误差至多 1 个 Q15 值），直接
-  得到 `exp(scale*(x-max))`，删除原先的全张量平方 Mul。`C=400,H=400,scale=0.176777`
-  三核路径最大误差约 1.5e-5（scale=2 约 9.9e-5），2 核/串行回退约 1.1e-4；
+  回退到 8×1 一维链）、广播 Add/Mul、Exp2 LUT、depthwise 5×5 行求和以及
+  广播 Div；行 max 链最终 H=1 时 Feature 已是紧凑 `[C]` 向量，无需额外
+  row gather；行求和同样可把 H 重排为 H'×W'，用全 1 的 5×5 深度卷积做二维
+  归约（H=400 取 20×20：20×20→4×4→2×2 共 2 级；H=12/16/20 只需 1 级），
+  最终 2×2 输出的像素 0 保存总和，再通过 RDMA surface-notch 收集为紧凑 `[C]`
+  向量；找不到有效二维分解或核数不足时回退到中心列 5×5 的一维链（H=400 为
+  4 级）。Exp2 LUT 由抓取的 Q15 Exp 表按节点平方生成 `exp(2*u)`（与 RK3566
+  exp2_lut 逐项误差至多 1 个 Q15 值），直接得到 `exp(scale*(x-max))`，删除
+  原先的全张量平方 Mul。`C=400,H=400,scale=0.176777` 三核路径最大误差约
+  1.4e-5（scale=2 约 9.8e-5），2 核/串行回退约 1.1e-4；
   H=4/8/12/20 也通过。`scale/2` 舍入为 1.0 时跳过全量 Mul（YOLO q_scaled
   路径）。C>=96 且 H>=16 时，广播 Add/Mul、Exp2 和 Div 等全量阶段把通道拆成
   最多 3 个 C2=8 对齐的带，逐阶段放入并行组；Exp2 的 loader 仍排在所有激活
@@ -322,8 +324,8 @@ ctest --test-dir build --output-on-failure
 - `rk3588_softmax`：通过，C=16/H=4、8、12、20，C=32/H=20/scale=0.5，
   C=400/H=400/scale=0.176777、scale=2 以及 C=400/H=400 的 2 核回退用例，
   均 0 mismatch；C=400 三核用例覆盖行 max（20×20 两级二维 MaxPool）、行求和
-  同核通道带链以及 Exp2 LUT 路径，最大误差约 1.5e-5（scale=2 约 9.9e-5）；
-  2 核回退约 1.1e-4；其余约 1e-3。
+  （20×20 两级二维 depthwise 归约）同核通道带链以及 Exp2 LUT 路径，最大误差
+  约 1.4e-5（scale=2 约 9.8e-5）；2 核回退约 1.1e-4；其余约 1e-3。
 - `rk3588_layout_transforms`：通过，F2N/N2F 在 C=32/64/400、T=400 上
   0 mismatch；B 打包 `N=400,K=32` 与 `N=64,K=400`（含声明目标已清零的
   变体）与 host 打包逐 word 一致；transpose `C=16,T=64`、`C=64,T=400` 与
