@@ -266,6 +266,9 @@ int main(int argc, char** argv) {
         ok = run_sigmoid_case(device, "16x8x8", 8, 8, 16, false) && ok;
         ok = run_sigmoid_case(device, "32x20x20", 20, 20, 32, false) && ok;
         ok = run_sigmoid_case(device, "32x8x8", 8, 8, 32, true) && ok;
+        ok = run_sigmoid_case(device, "64x80x80", 80, 80, 64, false) && ok;
+        ok = run_sigmoid_case(device, "128x40x40", 40, 40, 128, false) && ok;
+        ok = run_sigmoid_case(device, "64x80x80_silu", 80, 80, 64, true) && ok;
         if (!ok) return 1;
         std::printf("RK3588 FP16 EW tests: ok\n");
         return 0;

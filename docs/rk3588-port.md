@@ -110,7 +110,10 @@
 - RK3588 Sigmoid/SiLU/ReLU（实机验证）：Sigmoid 使用 LUT loader + DPU
   LUT 任务；SiLU 由 Sigmoid + 逐元素 Mul 组合，或卷积融合路径中的
   LUT loader + FP32 中间缓冲 + FP32→FP16 convert。Exp 使用同一 LUT
-  loader/DPU 任务和 Q15 Exp 表，供 Softmax 使用。
+  loader/DPU 任务和 Q15 Exp 表，供 Softmax 使用。独立的 Sigmoid/Exp
+  激活在元素数 ≥204800、`C%8==0`、可用核数 ≥2 且不在已有并行组内时，
+  按 8 通道带拆成最多 3 个任务，所有参与核的 LUT loader 排在组最前面，
+  随后各带任务轮询分配到核；较小激活保持单任务串行。
 - RK3588 逐元素 Div 与 per-channel 广播（实机验证）：Div 使用
   `EW_CFG=0x8303c0`、`DATA_FORMAT=0x48000002`、ERDMA feature `0x17841`
   和 `DPU 4084=1`；per-channel 广播通过 ERDMA data_mode=0
@@ -235,7 +238,9 @@ ctest --test-dir build --output-on-failure
   （最大误差约 0.0104，FP16 舍入）；广播 Add/Mul/Div 在 `16x8x8` /
   `64x20x20` 上通过。另新增 `32x160x160` Add（819200 元素）和
   `64x100x80` 广播 Mul（512000 元素），覆盖大尺寸逐元素通道并行路径；
-  `64x80x80`（409600 元素、C64）覆盖 C>=32 的较低门槛。
+  `64x80x80`（409600 元素、C64）覆盖 C>=32 的较低门槛。Sigmoid 新增
+  `64x80x80`、`128x40x40`，SiLU 新增 `64x80x80_silu`，覆盖独立激活的
+  并行通道带路径。
 - `rk3588_concat_split`：通过，concat（`16+32+16`@20×20、`64+64`@40×40）
   与 split（`16+16+32`@20×20、`8+24`@80×80）逐元素一致。
 - `rk3588_conv`：通过 21 个用例、0 mismatch（或 FP16 舍入级误差），覆盖

@@ -5,6 +5,7 @@
 #include "program_internal.hpp"
 #include "registers.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <vector>
@@ -334,10 +335,69 @@ void encode_activation(Program& program, const ActivationJob& job) {
     // runtime (flags 0x1); pairing the 0x30 S_POINTER values with ping-pong
     // submission hangs once another task follows the LUT task.
     ProgramAccess::state(program).job_flags = 1u;
+    const std::uint32_t(*tables)[kLutEntries] =
+        job.op == ActivationOp::Exp ? kExpLut : kSigmoidLut;
+
+    // Large activations can be split into independent C2=8 channel bands,
+    // one per participating core.  Each band gets its own LUT loader first;
+    // with the loaders at the front of the parallel group every core has its
+    // table loaded before the band task assigned to it runs.
+    const ProgramState& state = ProgramAccess::state(program);
+    std::uint32_t cores = 1u;
+    if (state.device && state.device->architecture) {
+        cores = std::max<std::uint32_t>(
+            1u, state.device->architecture->profile().cores);
+        if (state.core_limit != 0u) {
+            cores = std::min(cores, std::max(1u, state.core_limit));
+        }
+    }
+    const std::uint64_t elements =
+        static_cast<std::uint64_t>(job.c) * job.h * job.w;
+    const bool can_split =
+        elements >= 200u * 1024u && job.c % 8u == 0u && cores >= 2u &&
+        state.active_parallel_group == 0u &&
+        ProgramAccess::can_begin_parallel(program);
+    if (can_split) {
+        const std::uint32_t units = job.c / 8u;
+        const std::uint32_t ntiles = std::min<std::uint32_t>(3u, units);
+        if (ntiles >= 2u) {
+            const std::uint64_t plane_bytes =
+                static_cast<std::uint64_t>(job.h) * job.w * 16u;
+            const std::uint64_t lut_scratch =
+                ProgramAccess::lut_scratch_address(program, cores, 256u);
+            ParallelScope parallel(program);
+            for (std::uint32_t core = 0; core < cores; ++core) {
+                append_lut_loader(
+                    program,
+                    lut_scratch + static_cast<std::uint64_t>(core) * 256u,
+                    tables);
+            }
+            std::uint32_t c0 = 0;
+            for (std::uint32_t i = 0; i < ntiles; ++i) {
+                const std::uint32_t unit_count =
+                    units / ntiles + (i < units % ntiles ? 1u : 0u);
+                const std::uint32_t ct = unit_count * 8u;
+                const std::uint64_t offset =
+                    static_cast<std::uint64_t>(c0 / 8u) * plane_bytes;
+                const std::uint64_t bytes =
+                    static_cast<std::uint64_t>(ct) * job.h * job.w * 2u;
+                Buffer band_input =
+                    DeviceAccess::view(*job.input, offset, bytes);
+                Buffer band_output =
+                    DeviceAccess::view(*job.output, offset, bytes);
+                ActivationJob band = job;
+                band.input = &band_input;
+                band.output = &band_output;
+                band.c = ct;
+                append_activation_task(program, band);
+                c0 += ct;
+            }
+            return;
+        }
+    }
     // The LUT loader task writes 16 scratch bytes; the sigmoid task
     // overwrites the whole output afterwards, so the output is a safe scratch.
-    append_lut_loader(program, addresses.output,
-                      job.op == ActivationOp::Exp ? kExpLut : kSigmoidLut);
+    append_lut_loader(program, addresses.output, tables);
     append_activation_impl(program, job, addresses);
 }
 
