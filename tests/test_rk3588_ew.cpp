@@ -257,6 +257,8 @@ int main(int argc, char** argv) {
             ok = run_case(device, "64x80x80", 80, 80, 64, op) && ok;
             if (op == BinaryOp::Add) {
                 ok = run_case(device, "32x160x160", 160, 160, 32, op) && ok;
+                ok = run_case(device, "16x160x160", 160, 160, 16, op) && ok;
+                ok = run_case(device, "32x80x80", 80, 80, 32, op) && ok;
             }
         }
         ok = run_broadcast_case(device, "16x8x8", 8, 8, 16, BinaryOp::Add) && ok;

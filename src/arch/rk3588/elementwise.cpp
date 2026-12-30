@@ -113,7 +113,8 @@ void encode_elementwise(Program& program, const ElementwiseJob& job) {
         ProgramAccess::can_begin_parallel(program) &&
         job.c >= 16u && job.c % 8u == 0u &&
         static_cast<std::uint64_t>(job.c) * width >=
-            (job.c >= 32u ? 400u : 500u) * 1024u;
+            (job.c == 32u ? 200u : (job.c == 16u || job.c > 32u ? 400u : 500u)) *
+                1024u;
     if (can_split) {
         const std::uint32_t units = job.c / 8u;
         const std::uint32_t count = std::min<std::uint32_t>(3u, units);
