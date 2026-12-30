@@ -647,12 +647,13 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
         plan.bands.size() == 1u &&
         conv_macs >= 25u * 1000u * 1000u && conv_macs < 50u * 1000u * 1000u &&
         light_weight;
-    // Two-band plans leave the third core idle. Weight-light layers in the
-    // same 25M+ range gain from a third balanced band; weight-heavy layers
-    // keep the 100M threshold because each extra band re-reads the weights.
+    // Two-band plans leave the third core idle. Weight-light layers from
+    // 10M MACs up gain from a third balanced band (the 40x40 128->64/80 1x1
+    // layers); weight-heavy layers keep the 100M threshold because each
+    // extra band re-reads the weights.
     const bool light_weight_two_band =
         plan.bands.size() == 2u &&
-        conv_macs >= 25u * 1000u * 1000u && light_weight;
+        conv_macs >= 10u * 1000u * 1000u && light_weight;
     const bool refine_bands =
         (plan.bands.size() == 1u &&
          conv_macs >= 50u * 1000u * 1000u) ||
@@ -745,7 +746,6 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
         static_cast<std::uint64_t>(hout) * wout * 16u;
     const std::uint32_t band_count =
         static_cast<std::uint32_t>(plan.bands.size());
-
     // The vendor keeps one CBUF split for the whole operator (sized for the
     // largest band) instead of shrinking data banks for the last band.
     std::uint32_t max_in_rows = 0;
