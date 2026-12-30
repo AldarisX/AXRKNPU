@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -75,6 +76,14 @@ void encode_upsample(Program& program, const UpsampleJob& job) {
 
     ProgramAccess::retain(program, *job.input);
     ProgramAccess::retain(program, *job.output);
+    const bool can_parallel =
+        groups > 1u &&
+        ProgramAccess::state(program).active_parallel_group == 0u &&
+        ProgramAccess::can_begin_parallel(program);
+    std::unique_ptr<ParallelScope> parallel;
+    if (can_parallel) {
+        parallel = std::make_unique<ParallelScope>(program);
+    }
     for (std::uint32_t group = 0; group < groups; ++group) {
         std::vector<std::uint64_t> body;
         body.reserve(69);

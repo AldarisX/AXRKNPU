@@ -115,6 +115,10 @@ struct MatMulBPackJob {
     const Buffer* native_b = nullptr;
     uint32_t k = 0;
     uint32_t n = 0;
+    // The caller guarantees native_b padding is already zero (for example a
+    // freshly allocated internal transpose buffer).  This allows the pack to
+    // skip zero-fill tasks and parallelize the data copies.
+    bool destination_zero_filled = false;
 };
 
 // Device-side transpose between the feature [C/4][H][W][4] layout and a

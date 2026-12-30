@@ -4,6 +4,7 @@
 #include "program_internal.hpp"
 #include "registers.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <vector>
@@ -101,6 +102,57 @@ void encode_elementwise(Program& program, const ElementwiseJob& job) {
         c_addr + bytes > kAddressLimit) {
         throw Error(ErrorCode::Unsupported,
                     "RK3588 elementwise buffer is outside the 32-bit command window");
+    }
+
+    // Large elementwise operations are independent across channel groups.
+    // Split them into up to three C2=8-aligned bands and run them in one
+    // parallel group unless the caller already placed this task inside a
+    // parallel group (for example Softmax's own channel-band stages).
+    const bool can_split =
+        ProgramAccess::state(program).active_parallel_group == 0u &&
+        ProgramAccess::can_begin_parallel(program) &&
+        job.c >= 16u && job.c % 8u == 0u &&
+        static_cast<std::uint64_t>(job.c) * width >= 500u * 1024u;
+    if (can_split) {
+        const std::uint32_t units = job.c / 8u;
+        const std::uint32_t count = std::min<std::uint32_t>(3u, units);
+        if (count >= 2u) {
+            const std::uint64_t feature_plane_bytes =
+                static_cast<std::uint64_t>(width) * 16u;
+            ParallelScope parallel(program);
+            std::uint32_t c0 = 0;
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const std::uint32_t u =
+                    units / count + (i < units % count ? 1u : 0u);
+                const std::uint32_t ct = u * 8u;
+                const std::uint64_t feature_offset =
+                    static_cast<std::uint64_t>(c0 / 8u) *
+                    feature_plane_bytes;
+                const std::uint64_t feature_bytes =
+                    static_cast<std::uint64_t>(ct) * width * 2u;
+                Buffer input_a =
+                    DeviceAccess::view(*job.input_a, feature_offset,
+                                       feature_bytes);
+                Buffer input_b =
+                    job.broadcast_b
+                        ? DeviceAccess::view(*job.input_b,
+                                             static_cast<std::uint64_t>(c0) * 2u,
+                                             static_cast<std::uint64_t>(ct) * 2u)
+                        : DeviceAccess::view(*job.input_b, feature_offset,
+                                             feature_bytes);
+                Buffer output =
+                    DeviceAccess::view(*job.output, feature_offset,
+                                       feature_bytes);
+                ElementwiseJob band_job = job;
+                band_job.input_a = &input_a;
+                band_job.input_b = &input_b;
+                band_job.output = &output;
+                band_job.c = ct;
+                encode_elementwise(program, band_job);
+                c0 += ct;
+            }
+            return;
+        }
     }
 
     const std::uint32_t ew_cfg =

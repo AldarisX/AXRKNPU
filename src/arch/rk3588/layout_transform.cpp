@@ -314,6 +314,9 @@ void encode_feature_transpose(Program& program, const FeatureTransposeJob& job) 
     pack.native_b = &native_b;
     pack.n = job.t;
     pack.k = job.c;
+    // Device allocations are zeroed and only valid rows/K prefixes are
+    // written, so padding remains zero across resubmits.
+    pack.destination_zero_filled = true;
     encode_matmul_b_pack(program, pack);
 
     MatMulJob mm;
@@ -365,62 +368,97 @@ void encode_matmul_b_pack(Program& program, const MatMulBPackJob& job) {
         throw Error(ErrorCode::InvalidState,
                     "RK3588 MatMul B pack has no device context");
     }
-    // One 1024-byte zero block for padded N rows / K tails.
-    Buffer zero = DeviceAccess::allocate(state->device, 1024u, 0);
-    ProgramAccess::retain(program, zero);
-    {
+    // One 1024-byte zero block for padded N rows / K tails.  A caller that
+    // guarantees a zero-filled destination (such as feature_transpose's fresh
+    // internal buffer) skips this allocation and the zero-fill tasks.
+    Buffer zero;
+    std::uint64_t zbase = 0;
+    if (!job.destination_zero_filled) {
+        zero = DeviceAccess::allocate(state->device, 1024u, 0);
+        ProgramAccess::retain(program, zero);
         std::vector<std::uint16_t> zeros(512u, 0u);
         zero.write(zeros.data(), zeros.size() * 2u);
+        zbase = checked_base(zero, "MatMul B pack zero");
     }
-    const std::uint64_t zbase = checked_base(zero, "MatMul B pack zero");
 
     const std::uint32_t kgroups = k_pad / 32u;
     const std::uint32_t ngroups = n_pad / 16u;
     const std::uint32_t src_row_pixels = k / 8u;
-    for (std::uint32_t ng = 0; ng < ngroups; ++ng) {
-        for (std::uint32_t kg = 0; kg < kgroups; ++kg) {
-            const std::uint64_t dst_block =
-                dbase + (static_cast<std::uint64_t>(ng) * kgroups + kg) * 1024u;
-            const std::uint32_t n_start = ng * 16u;
-            const std::uint32_t valid_rows =
-                n_start >= n ? 0u : std::min(16u, n - n_start);
-            const std::uint32_t k_start = kg * 32u;
-            const std::uint32_t kvalid =
-                k_start >= k ? 0u : std::min(32u, k - k_start);
-            const bool full = valid_rows == 16u && kvalid == 32u;
-            if (!full) {
-                // Zero the whole 16x32 block (padded rows and K tail).
-                append_contiguous_copy(
-                    program, static_cast<std::uint32_t>(zbase),
-                    static_cast<std::uint32_t>(dst_block), 512u);
-            }
-            if (valid_rows == 0u || kvalid == 0u) continue;
-            if (kvalid == 32u) {
-                const std::uint32_t line_notch =
-                    (src_row_pixels - 4u) << 19;
-                const std::uint64_t src_base =
-                    sbase + (static_cast<std::uint64_t>(n_start) * k + k_start) * 2u;
-                RawTask task = make_transfer_task(
-                    static_cast<std::uint32_t>(src_base),
-                    static_cast<std::uint32_t>(dst_block),
-                    4u, valid_rows, 8u, line_notch, 0u,
-                    4u, valid_rows, 8u, 1024u, 0u, 1024u);
-                ProgramAccess::append(program, std::move(task));
-            } else {
-                // Partial 16-element K tail: write each row's valid prefix
-                // contiguously; the block was zeroed above so the rest stays
-                // zero.
-                for (std::uint32_t row = 0; row < valid_rows; ++row) {
-                    const std::uint64_t src_row =
-                        sbase + (static_cast<std::uint64_t>(n_start + row) * k +
-                                 k_start) * 2u;
+
+    // Padding blocks (padded N rows and partial K tails) need their full
+    // 16x32 block zero before the valid-row copies.  A zero-filled
+    // destination already satisfies that requirement and needs no zero pass.
+    if (!job.destination_zero_filled) {
+        for (std::uint32_t ng = 0; ng < ngroups; ++ng) {
+            for (std::uint32_t kg = 0; kg < kgroups; ++kg) {
+                const std::uint32_t n_start = ng * 16u;
+                const std::uint32_t valid_rows =
+                    n_start >= n ? 0u : std::min(16u, n - n_start);
+                const std::uint32_t k_start = kg * 32u;
+                const std::uint32_t kvalid =
+                    k_start >= k ? 0u : std::min(32u, k - k_start);
+                if (valid_rows != 16u || kvalid != 32u) {
+                    const std::uint64_t dst_block =
+                        dbase + (static_cast<std::uint64_t>(ng) * kgroups +
+                                 kg) * 1024u;
                     append_contiguous_copy(
-                        program, static_cast<std::uint32_t>(src_row),
-                        static_cast<std::uint32_t>(dst_block + row * 64u),
-                        kvalid);
+                        program, static_cast<std::uint32_t>(zbase),
+                        static_cast<std::uint32_t>(dst_block), 512u);
                 }
             }
         }
+    }
+
+    auto emit_data_tasks = [&]() {
+        for (std::uint32_t ng = 0; ng < ngroups; ++ng) {
+            for (std::uint32_t kg = 0; kg < kgroups; ++kg) {
+                const std::uint64_t dst_block =
+                    dbase + (static_cast<std::uint64_t>(ng) * kgroups + kg) * 1024u;
+                const std::uint32_t n_start = ng * 16u;
+                const std::uint32_t valid_rows =
+                    n_start >= n ? 0u : std::min(16u, n - n_start);
+                const std::uint32_t k_start = kg * 32u;
+                const std::uint32_t kvalid =
+                    k_start >= k ? 0u : std::min(32u, k - k_start);
+                if (valid_rows == 0u || kvalid == 0u) continue;
+                if (kvalid == 32u) {
+                    const std::uint32_t line_notch =
+                        (src_row_pixels - 4u) << 19;
+                    const std::uint64_t src_base =
+                        sbase +
+                        (static_cast<std::uint64_t>(n_start) * k + k_start) * 2u;
+                    RawTask task = make_transfer_task(
+                        static_cast<std::uint32_t>(src_base),
+                        static_cast<std::uint32_t>(dst_block),
+                        4u, valid_rows, 8u, line_notch, 0u,
+                        4u, valid_rows, 8u, 1024u, 0u, 1024u);
+                    ProgramAccess::append(program, std::move(task));
+                } else {
+                    // Partial 16-element K tail: write each row's valid prefix
+                    // contiguously.  The zero pass (or the caller's
+                    // zero-filled destination) keeps the rest zero.
+                    for (std::uint32_t row = 0; row < valid_rows; ++row) {
+                        const std::uint64_t src_row =
+                            sbase +
+                            (static_cast<std::uint64_t>(n_start + row) * k +
+                             k_start) * 2u;
+                        append_contiguous_copy(
+                            program, static_cast<std::uint32_t>(src_row),
+                            static_cast<std::uint32_t>(dst_block + row * 64u),
+                            kvalid);
+                    }
+                }
+            }
+        }
+    };
+
+    const bool large_pack =
+        static_cast<std::uint64_t>(n) * k >= 65536u;
+    if (large_pack && ProgramAccess::can_begin_parallel(program)) {
+        ParallelScope parallel(program);
+        emit_data_tasks();
+    } else {
+        emit_data_tasks();
     }
 }
 

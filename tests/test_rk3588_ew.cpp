@@ -253,10 +253,14 @@ int main(int argc, char** argv) {
             ok = run_case(device, "16x8x8", 8, 8, 16, op) && ok;
             ok = run_case(device, "64x20x20", 20, 20, 64, op) && ok;
             ok = run_case(device, "64x80x80", 80, 80, 64, op) && ok;
+            if (op == BinaryOp::Add) {
+                ok = run_case(device, "32x160x160", 160, 160, 32, op) && ok;
+            }
         }
         ok = run_broadcast_case(device, "16x8x8", 8, 8, 16, BinaryOp::Add) && ok;
         ok = run_broadcast_case(device, "64x20x20", 20, 20, 64, BinaryOp::Mul) && ok;
         ok = run_broadcast_case(device, "64x20x20", 20, 20, 64, BinaryOp::Div) && ok;
+        ok = run_broadcast_case(device, "64x100x80", 100, 80, 64, BinaryOp::Mul) && ok;
         ok = run_relu_case(device, 8, 8, 16) && ok;
         ok = run_relu_case(device, 20, 20, 32) && ok;
         ok = run_sigmoid_case(device, "16x8x8", 8, 8, 16, false) && ok;

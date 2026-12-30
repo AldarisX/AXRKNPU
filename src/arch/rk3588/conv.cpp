@@ -625,6 +625,24 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
         dense_channel_tiles = true;
     }
 
+    // Fused-SiLU output is produced as FP32 and converted to FP16 after all
+    // convolution bands complete.  For large outputs, split the conversion
+    // into independent 16-channel bands so it can use the spare cores.
+    std::vector<Tile> convert_tiles;
+    if (silu && job.cout >= 48u && job.cout % 16u == 0u &&
+        static_cast<std::uint64_t>(job.cout) * hout * wout >=
+            500u * 1024u) {
+        const std::uint32_t units = job.cout / 16u;
+        const std::uint32_t ntiles = 3u;
+        std::uint32_t c0 = 0;
+        for (std::uint32_t i = 0; i < ntiles; ++i) {
+            const std::uint32_t unit_count =
+                units / ntiles + (i < units % ntiles ? 1u : 0u);
+            convert_tiles.push_back(Tile{c0, unit_count * 16u});
+            c0 += unit_count * 16u;
+        }
+    }
+
     if (silu) {
         // LUT-using jobs are submitted in PC-only mode (flags 0x1).
         ProgramAccess::state(program).job_flags = 1u;
@@ -782,9 +800,27 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     }
 
     if (silu) {
-        append_fp32_to_fp16_convert(program, intermediate,
-                                    intermediate_addr, *job.output,
-                                    output_addr, hout, wout, job.cout);
+        if (convert_tiles.size() >= 2u &&
+            ProgramAccess::can_begin_parallel(program)) {
+            ParallelScope parallel(program);
+            for (const Tile& band : convert_tiles) {
+                const std::uint64_t intermediate_band =
+                    intermediate_addr +
+                    static_cast<std::uint64_t>(band.c0 / 4u) *
+                        full_plane_stride;
+                const std::uint64_t output_band =
+                    output_addr +
+                    static_cast<std::uint64_t>(band.c0 / 8u) *
+                        full_plane_stride;
+                append_fp32_to_fp16_convert(
+                    program, intermediate, intermediate_band, *job.output,
+                    output_band, hout, wout, band.ct);
+            }
+        } else {
+            append_fp32_to_fp16_convert(program, intermediate,
+                                        intermediate_addr, *job.output,
+                                        output_addr, hout, wout, job.cout);
+        }
     }
 }
 
