@@ -17,8 +17,8 @@
 //                all-ones 5x5 kernels and reaches a 2x2 output whose pixel 0
 //                holds the sum (H=400 as 20x20 takes two stages), otherwise
 //                the center-column 1D chain is used;
-//   * divide:    compact row sum -> per-channel broadcast Div (the fused
-//                per-band path appends it to the row-sum parallel group).
+//   * divide:    compact row sum -> per-channel broadcast Div; on the fused
+//                three-core path the whole head runs in one parallel group.
 // The reduced tensors end in a 1x1 (max) or 2x2 (sum) Feature whose pixel 0
 // holds the result; a DPU row gather packs pixel 0 into the compact [C] EW
 // vector.
@@ -402,10 +402,11 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
     // With three bands on three cores, ordering all three band tasks of
     // each stage together keeps one band's whole PPU max chain on one core.
     // The chain ends with the band's negative max, shift Add and optional
-    // scale/2 Mul, so the final task is a DPU task (no PPU reset) and no
-    // extra barrier is needed.  Other core limits keep the existing
-    // serial-max + parallel-EW path because cores would not preserve the
-    // band chain.
+    // scale/2 Mul. When the fused row-sum plan is also available, the same
+    // parallel group continues through the Exp2 loaders/activations, sum
+    // stages, row gather and Div, so the whole head is one group.  Other
+    // core limits keep the existing serial-max + parallel-EW path because
+    // cores would not preserve the band chain.
     std::uint32_t effective_cores = 1u;
     {
         const auto device_state = ProgramAccess::state(program).device;
@@ -429,8 +430,9 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
     Buffer shifted_half;
     const std::uint16_t half = arch::f32_to_f16(job.scale * 0.5f);
     const bool scale_half = half != 0x3c00u;
+    std::unique_ptr<ParallelScope> shared_scope;
     if (fused_max) {
-        ParallelScope parallel(program);
+        shared_scope = std::make_unique<ParallelScope>(program);
         Buffer max_current = *job.input;
         for (const MaxStage& stage : max_plan.stages) {
             Buffer next = alloc_raw(static_cast<std::uint64_t>(c) *
@@ -644,7 +646,8 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
     const SumPlan sum_plan_1d = make_sum_plan_1d(sum_stages, h);
     const bool band_fusion_eligible =
         parallel_bands && effective_cores == 3u && channel_bands.size() == 3u &&
-        ProgramAccess::state(program).active_parallel_group == 0u;
+        (ProgramAccess::state(program).active_parallel_group == 0u ||
+         shared_scope != nullptr);
     SumPlan fused_plan;
     bool fused_plan_two_d = false;
     bool fused_plan_available = false;
@@ -694,6 +697,12 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
     const bool fused_sum =
         fused_plan_available && ProgramAccess::can_begin_parallel(program);
     const bool two_d_sum = fused_sum && fused_plan_two_d;
+    if (shared_scope && !fused_sum) {
+        shared_scope.reset();
+    }
+    if (!shared_scope && fused_sum) {
+        shared_scope = std::make_unique<ParallelScope>(program);
+    }
 
     std::vector<float> weights(
         static_cast<std::size_t>(c) * kKernel * kKernel, 0.0f);
@@ -717,15 +726,12 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
     Buffer sum_vec = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
     ProgramAccess::retain(program, sum_vec);
 
-    // The Exp2 LUT loader/activation tasks and the fused row-sum/divide tasks
-    // all have per-band dependencies, so on the fused path they share one
-    // parallel group: each core runs its loader, activation, sum stages,
-    // gather and Div without an intermediate group barrier.
+    // The fused max chain may already have opened shared_scope. The Exp2
+    // loader/activation and the fused row-sum/divide keep using that group
+    // (creating it here when the max chain was serial), so each core runs its
+    // band's max chain, shift, Mul, loader, activation, sum stages, gather and
+    // Div in order without any intermediate group barrier.
     Buffer exp_buf = alloc_raw(feature_bytes);
-    std::unique_ptr<ParallelScope> merged_scope;
-    if (fused_sum) {
-        merged_scope = std::make_unique<ParallelScope>(program);
-    }
     if (parallel_bands) {
         std::vector<Buffer> inputs;
         std::vector<Buffer> outputs;
@@ -736,7 +742,7 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
             outputs.push_back(feature_view(exp_buf, band.c0, band.ct, h));
         }
         std::unique_ptr<ParallelScope> exp_scope;
-        if (!merged_scope) {
+        if (!shared_scope) {
             exp_scope = std::make_unique<ParallelScope>(program);
         }
         // All loaders precede the activation tasks so every core that runs an
@@ -801,7 +807,7 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
                 fused_plan.init_w));
         }
         std::unique_ptr<ParallelScope> sum_scope;
-        if (!merged_scope) {
+        if (!shared_scope) {
             sum_scope = std::make_unique<ParallelScope>(program);
         }
         for (const SumStage& stage : fused_plan.stages) {
