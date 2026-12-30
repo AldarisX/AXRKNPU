@@ -451,4 +451,34 @@ inline constexpr std::uint64_t kLutLoaderBody[69] = {
     0x200100000000506cull,
 };
 
+// kExp2LutStorage is derived from the captured kExpLut: the Q15 node values
+// are squared (v^2 / 32768, clamped to 0x7fff), which produces Q15(exp(2*u))
+// on the same LUT nodes. The transformation was checked against the RK3566
+// exp2_lut tables (max difference 1 Q15 unit).
+namespace exp2_lut {
+
+constexpr std::uint32_t q15_square(std::uint32_t v) {
+    if (v >= 0x7fffu) return 0x7fffu;
+    return static_cast<std::uint32_t>(
+        (static_cast<std::uint64_t>(v) * v + 16384u) >> 15);
+}
+
+struct Storage {
+    std::uint32_t values[2][513];
+};
+
+constexpr Storage make() {
+    Storage out{};
+    for (int table = 0; table < 2; ++table) {
+        for (int i = 0; i < 513; ++i) {
+            out.values[table][i] = q15_square(kExpLut[table][i]);
+        }
+    }
+    return out;
+}
+
+inline constexpr Storage kStorage = make();
+
+}  // namespace exp2_lut
+
 }  // namespace rknpu::arch::rk3588

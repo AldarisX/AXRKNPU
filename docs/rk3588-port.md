@@ -141,24 +141,25 @@
   清除 multi-pixel 位。广播 Sub 仍保持 `Unsupported`。
 - RK3588 Softmax（实机验证）：`[C][H][1]`（H%4==0）使用 chained PPU
   MaxPool（kernel 8×1，stride 8×1，中间高度可为任意值，RK3588 PPU 通过
-  显式 surface stride Address，无需 4 像素对齐）、广播 Add/Mul、Exp LUT、
-  Mul 平方、chained depthwise 5×5 行求和（stride 5、中心列全 1，4 像素对齐）以及广播 Div；
-  row0 通过 RDMA surface-notch 收集为紧凑 `[C]` 向量。5×5 归约把 H=400 的
-  行求和从 6 个 stage 降到 4 个 stage。`C=400,H=400,scale=0.176777` 最大误差
-  在按带行求和路径约 1.4e-5（scale=2 约 9.6e-5），串行回退约 1.1e-4
-  （scale=2 约 1.4e-3）；H=4/8/12/20 也通过。`scale/2` 舍入为
-  1.0 时跳过全量 Mul（YOLO q_scaled 路径）。C>=96 且 H>=16 时，广播 Add/Mul、
-  Exp 和平方/Div 等全量逐元素阶段把通道拆成最多 3 个 C2=8 对齐的带，逐阶段
-  放入并行组；Exp 的 loader 仍排在所有激活任务之前。有效核数为 3 时，行 max
-  的每个阶段按“阶段优先、通道带次之”排进同一个并行组，使每个核拿到同一
-  通道带的完整 PPU max 链，链尾接该通道带的 row gather、负 max 和 shift
-  Add；切片末尾是非 PPU 的 shift Add，因此不触发 PPU 复位，也不增加阶段
-  屏障。原 3×3（6 stage）版本的 depthwise 行求和与最终 Div 同核链方案实测
-  因任务过多而回退；当前 5×5 行求和同样按“阶段优先、通道带次之”的同一
-  并行组方案执行（有效核数为 3 且每条带的 depthwise 阶段保持单任务时），
+  显式 surface stride Address，无需 4 像素对齐）、广播 Add/Mul、Exp2 LUT、
+  chained depthwise 5×5 行求和（stride 5、中心列全 1，4 像素对齐）以及广播 Div；
+  行 max 链最终 H=1 时 Feature 已是紧凑 `[C]` 向量，无需额外 row gather；行求和
+  最终 H=4，row0 通过 RDMA surface-notch 收集为紧凑 `[C]` 向量。5×5 归约把
+  H=400 的行求和从 6 个 stage 降到 4 个 stage。Exp2 LUT 由抓取的 Q15 Exp 表按
+  节点平方生成 `exp(2*u)`（与 RK3566 exp2_lut 逐项误差至多 1 个 Q15 值），直接
+  得到 `exp(scale*(x-max))`，删除原先的全张量平方 Mul。`C=400,H=400,scale=0.176777`
+  三核路径最大误差约 1.5e-5（scale=2 约 9.9e-5），2 核/串行回退约 1.1e-4；
+  H=4/8/12/20 也通过。`scale/2` 舍入为 1.0 时跳过全量 Mul（YOLO q_scaled
+  路径）。C>=96 且 H>=16 时，广播 Add/Mul、Exp2 和 Div 等全量阶段把通道拆成
+  最多 3 个 C2=8 对齐的带，逐阶段放入并行组；Exp2 的 loader 仍排在所有激活
+  任务之前。有效核数为 3 时，行 max 的每个阶段按“阶段优先、通道带次之”排进
+  同一个并行组，每个核拿到同一通道带的完整 PPU max 链，链尾接负 max 和
+  shift Add；切片末尾是非 PPU 的 shift Add，因此不触发 PPU 复位，也不增加
+  阶段屏障。原 3×3（6 stage）版本的 depthwise 行求和与最终 Div 同核链方案
+  实测因任务过多而回退；当前 5×5 行求和同样按“阶段优先、通道带次之”的
+  同一并行组方案执行（有效核数为 3 且每条带的 depthwise 阶段保持单任务时），
   每条带在自己的核上完成 4 级卷积和 row gather，Div 仍按通道带并行；核数
-  不足或带内会拆任务时回退为整 C 串行行求和。独立 C400×H400 计时在本轮开始时约
-  1.9 ms，融合行 max 后约 1.5 ms，输出误差不变。
+  不足或带内会拆任务时回退为整 C 串行行求和。
 - RK3588 Feature↔normal / transpose / MatMul B 打包（实机验证）：
   feature_to_normal 按 token 用 RDMA surface notch 收集 C 个通道；
   normal_to_feature 按 8 通道组用 RDMA line notch 跳过正常行剩余通道；
@@ -318,9 +319,9 @@ ctest --test-dir build --output-on-failure
   `20x20x64` 覆盖 Upsample 通道组并行路径。
 - `rk3588_softmax`：通过，C=16/H=4、8、12、20，C=32/H=20/scale=0.5，
   C=400/H=400/scale=0.176777、scale=2 以及 C=400/H=400 的 2 核回退用例，
-  均 0 mismatch；C=400 三核用例覆盖行 max 与行求和的同核通道带链并行路径，
-  最大误差约 1.4e-5（scale=2 约 9.6e-5）；2 核回退约 1.1e-4（scale=2 约
-  1.4e-3）；其余约 1e-3。
+  均 0 mismatch；C=400 三核用例覆盖行 max、行求和同核通道带链以及 Exp2 LUT
+  路径，最大误差约 1.5e-5（scale=2 约 9.9e-5）；2 核回退约 1.1e-4；其余约
+  1e-3。
 - `rk3588_layout_transforms`：通过，F2N/N2F 在 C=32/64/400、T=400 上
   0 mismatch；B 打包 `N=400,K=32` 与 `N=64,K=400`（含声明目标已清零的
   变体）与 host 打包逐 word 一致；transpose `C=16,T=64`、`C=64,T=400` 与
