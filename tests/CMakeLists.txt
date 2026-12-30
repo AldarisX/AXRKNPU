@@ -84,6 +84,16 @@ set_tests_properties(rk3588_int8_conv PROPERTIES
     TIMEOUT 300
 )
 
+add_executable(test_rk3588_conv_parallel test_rk3588_conv_parallel.cpp)
+target_link_libraries(test_rk3588_conv_parallel PRIVATE rknpu)
+target_include_directories(test_rk3588_conv_parallel PRIVATE ../src)
+add_test(NAME rk3588_conv_parallel COMMAND test_rk3588_conv_parallel)
+set_tests_properties(rk3588_conv_parallel PROPERTIES
+    SKIP_RETURN_CODE 77
+    LABELS "hardware"
+    TIMEOUT 120
+)
+
 add_executable(test_rk3588_copy test_rk3588_copy.cpp)
 target_link_libraries(test_rk3588_copy PRIVATE rknpu)
 target_include_directories(test_rk3588_copy PRIVATE ../src)

@@ -45,6 +45,18 @@ struct DeviceAccess {
     static Buffer allocate(Device& device, std::size_t bytes, uint32_t flags);
     static Buffer allocate(const std::shared_ptr<DeviceState>& device,
                            std::size_t bytes, uint32_t flags);
+    // Return a byte-range view of an existing allocation.  Used by internal
+    // encoders that split a channel dimension into independent bands.
+    static Buffer view(const Buffer& buffer, std::size_t offset_bytes,
+                       std::size_t size_bytes) {
+        if (!buffer.valid() || offset_bytes > buffer.size_bytes() ||
+            size_bytes > buffer.size_bytes() - offset_bytes) {
+            throw Error(ErrorCode::InvalidArgument,
+                        "buffer view does not fit its parent allocation");
+        }
+        return Buffer(buffer.state_, buffer.offset_bytes_ + offset_bytes,
+                      size_bytes);
+    }
 };
 
 }  // namespace rknpu::detail

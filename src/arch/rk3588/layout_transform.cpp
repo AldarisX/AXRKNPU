@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -216,6 +217,10 @@ void encode_layout_transform(Program& program, const LayoutTransformJob& job) {
         // feature planes (surface notch skips T-1 other pixels), DPU writes
         // C contiguous FP16 values into the normal row.
         const std::uint32_t surf_notch = (t - 1u) * 16u;
+        // Every token writes its own normal row; the per-token DPU tasks are
+        // independent and can be spread across the NPU cores.
+        std::unique_ptr<ParallelScope> parallel;
+        if (t > 1u) parallel = std::make_unique<ParallelScope>(program);
         for (std::uint32_t token = 0; token < t; ++token) {
             RawTask task = make_transfer_task(
                 static_cast<std::uint32_t>(fbase + token * 16u),
@@ -230,6 +235,8 @@ void encode_layout_transform(Program& program, const LayoutTransformJob& job) {
         // C-8 channels of each row); DPU writes the contiguous feature plane.
         const std::uint32_t groups = c / 8u;
         const std::uint32_t skip_line = (groups - 1u) << 19;
+        std::unique_ptr<ParallelScope> parallel;
+        if (groups > 1u) parallel = std::make_unique<ParallelScope>(program);
         for (std::uint32_t g = 0; g < groups; ++g) {
             RawTask task = make_transfer_task(
                 static_cast<std::uint32_t>(nbase + g * 16u),

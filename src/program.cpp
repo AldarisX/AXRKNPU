@@ -46,6 +46,55 @@ std::size_t task_word_size(const RawTask& task) {
 
 }  // namespace
 
+namespace detail {
+
+bool ProgramAccess::can_begin_parallel(Program& program) {
+    const ProgramState& program_state = state(program);
+    return program_state.tasks.empty() ||
+           !program_state.tasks.back().reset_after_submit;
+}
+
+std::uint64_t ProgramAccess::lut_scratch_address(Program& program,
+                                                 std::uint32_t slots,
+                                                 std::uint32_t slot_bytes) {
+    if (slots == 0 || slot_bytes == 0) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "LUT scratch slot dimensions must be non-zero");
+    }
+    ProgramState& program_state = state(program);
+    const std::uint64_t need =
+        static_cast<std::uint64_t>(slots) * slot_bytes;
+    if (need > (std::uint64_t{1} << 32)) {
+        throw Error(ErrorCode::Unsupported,
+                    "LUT scratch buffer exceeds the 32-bit window");
+    }
+    if (!program_state.lut_scratch.valid()) {
+        if (!program_state.device) {
+            throw Error(ErrorCode::InvalidState,
+                        "program has no device for LUT scratch allocation");
+        }
+        // Device allocations are page-rounded; allocate at least a page so
+        // all current and future per-core slots share one stable address.
+        const std::size_t bytes = static_cast<std::size_t>(
+            std::max<std::uint64_t>(need, 4096u));
+        program_state.lut_scratch =
+            DeviceAccess::allocate(program_state.device, bytes, 0);
+    }
+    if (program_state.lut_scratch.size_bytes() < need) {
+        throw Error(ErrorCode::Unsupported,
+                    "LUT scratch buffer is smaller than the requested slots");
+    }
+    const std::uint64_t address =
+        BufferAccess::dma_address(program_state.lut_scratch);
+    if (address == 0 || address > (std::uint64_t{1} << 32) - need) {
+        throw Error(ErrorCode::Unsupported,
+                    "LUT scratch buffer is outside the 32-bit command window");
+    }
+    return address;
+}
+
+}  // namespace detail
+
 Program::Program(Device device) {
     if (!device.valid()) {
         throw Error(ErrorCode::InvalidState, "cannot create a program without an open device");

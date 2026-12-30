@@ -210,7 +210,7 @@ void build_conv_task(Program& program, const Conv2dJob& job,
         compact_c3
             ? job.cout * 8u * taps * 2u
             : (depthwise ? cout_task * taps * 2u
-                         : job.cout * job.cin * taps * 2u);
+                         : cout_task * job.cin * taps * 2u);
     const std::uint32_t cbuf = (weight_banks << 4) | data_banks;
     const std::uint32_t mode =
         depthwise ? 0x123u : (compact_c3 ? 0x6000a120u : 0x120u);
@@ -261,7 +261,7 @@ void build_conv_task(Program& program, const Conv2dJob& job,
     cna(0x1030, weight_bytes_task);
     cna(0x1034, cin_pad * taps * 2u);
     cna(0x1038, (job.kernel << 24) | (job.kernel << 16) |
-                    (depthwise ? 1u : job.cout));
+                    (depthwise ? 1u : cout_task));
     cna(0x1040, cbuf);
     cna(0x1044, entries);
     cna(0x104c, 0xbu);
@@ -548,6 +548,7 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     std::vector<Tile> tiles;
     std::uint32_t c_effective = job.cin;  // used for band row sizing
     std::uint64_t plan_weight_bytes = weight_bytes;
+    bool dense_channel_tiles = false;
     if (depthwise) {
         // Depthwise tasks use 32-channel channel tiles when a single task
         // would need spatial banding; small inputs stay in one task.
@@ -604,10 +605,29 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     const BandPlan plan = plan_bands(
         job, hout, weight_req, compact_c3, depthwise, c_effective);
 
+    // Dense output channels are stored in 16-channel weight groups.  When
+    // there are only one or two spatial bands, splitting the output into up
+    // to three balanced tiles lets the free cores work on independent output
+    // channel slices instead of leaving cores idle.
+    if (!depthwise && !compact_c3 && job.kernel > 1u &&
+        job.cout % 16u == 0u && job.cout >= 128u &&
+        plan.bands.size() <= 2u) {
+        const std::uint32_t units = job.cout / 16u;
+        const std::uint32_t ntiles = 3u;
+        tiles.clear();
+        std::uint32_t c0 = 0;
+        for (std::uint32_t i = 0; i < ntiles; ++i) {
+            const std::uint32_t unit_count =
+                units / ntiles + (i < units % ntiles ? 1u : 0u);
+            tiles.push_back(Tile{c0, unit_count * 16u});
+            c0 += unit_count * 16u;
+        }
+        dense_channel_tiles = true;
+    }
+
     if (silu) {
         // LUT-using jobs are submitted in PC-only mode (flags 0x1).
         ProgramAccess::state(program).job_flags = 1u;
-        append_lut_loader(program, intermediate_addr, kSiluLut);
     }
     ProgramAccess::retain(program, *job.input);
     ProgramAccess::retain(program, *job.weight);
@@ -640,7 +660,9 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     }
     const std::uint32_t weight_banks = kCbufBanks - data_banks;
 
-    for (const Band& band : plan.bands) {
+    auto emit_band_tasks = [&]() {
+    for (std::size_t bi = 0; bi < plan.bands.size(); ++bi) {
+        const Band& band = plan.bands[bi];
         const std::uint64_t band_in_ptr =
             compact_c3
                 ? input_addr + static_cast<std::uint64_t>(band.in_start) *
@@ -654,11 +676,13 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
             throw Error(ErrorCode::Unsupported,
                         "RK3588 convolution stride field overflows");
         }
-        for (const Tile& tile : tiles) {
+        for (std::size_t ti = 0; ti < tiles.size(); ++ti) {
+            const std::size_t tile_index =
+                dense_channel_tiles ? (ti + bi) % tiles.size() : ti;
+            const Tile& tile = tiles[tile_index];
             const std::uint32_t cin_task =
                 compact_c3 ? 3u : (depthwise ? tile.ct : job.cin);
-            const std::uint32_t cout_task =
-                depthwise ? tile.ct : job.cout;
+            const std::uint32_t cout_task = tile.ct;
             const std::uint32_t grains =
                 grains_for(job, plan, band, compact_c3, band_count, cin_task);
             const std::uint32_t entries =
@@ -683,6 +707,15 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
                          : static_cast<std::uint64_t>(tile.c0 / 8u) *
                                full_plane_stride;
                 out_ptr += out_channel_bytes;
+            } else if (dense_channel_tiles) {
+                weight_ptr += static_cast<std::uint64_t>(tile.c0) *
+                              job.cin * taps * 2u;
+                bias_ptr += static_cast<std::uint64_t>(tile.c0) * 4u;
+                out_ptr +=
+                    silu ? static_cast<std::uint64_t>(tile.c0 / 4u) *
+                               full_plane_stride
+                         : static_cast<std::uint64_t>(tile.c0 / 8u) *
+                               full_plane_stride;
             }
             const std::uint64_t actual_band_input_bytes =
                 compact_c3
@@ -704,6 +737,48 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
                             silu, depthwise, compact_c3, hout, wout, grains,
                             entries, cin_task, cout_task);
         }
+    }
+
+    };
+
+    const std::size_t task_count = plan.bands.size() * tiles.size();
+    const bool can_parallel =
+        task_count >= 2 && ProgramAccess::can_begin_parallel(program);
+    std::uint32_t lut_cores = 0;
+    std::uint64_t lut_scratch = 0;
+    if (can_parallel && silu) {
+        const auto device_state = ProgramAccess::state(program).device;
+        if (!device_state || !device_state->architecture) {
+            throw Error(ErrorCode::InvalidState,
+                        "RK3588 convolution program has no architecture backend");
+        }
+        lut_cores = std::max<std::uint32_t>(
+            1u, device_state->architecture->profile().cores);
+        // One distinct slot per core; the loader only touches a tiny dummy
+        // pixel area, so 256 bytes leaves generous alignment padding.
+        lut_scratch = ProgramAccess::lut_scratch_address(
+            program, lut_cores, 256u);
+    }
+
+    if (can_parallel) {
+        ParallelScope parallel_scope(program);
+        if (silu) {
+            // The parallel slice assigns tasks to cores round-robin. With all
+            // loaders at the front, every participating core executes its own
+            // loader before any convolution band assigned to that core.
+            for (std::uint32_t core = 0; core < lut_cores; ++core) {
+                append_lut_loader(program,
+                                  lut_scratch +
+                                      static_cast<std::uint64_t>(core) * 256u,
+                                  kSiluLut);
+            }
+        }
+        emit_band_tasks();
+    } else {
+        if (silu) {
+            append_lut_loader(program, intermediate_addr, kSiluLut);
+        }
+        emit_band_tasks();
     }
 
     if (silu) {

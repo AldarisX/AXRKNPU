@@ -91,6 +91,7 @@ int main() {
         ok = run_case(device, "c16h20", 16, 20, 1.0f) && ok;
         ok = run_case(device, "c32h20s", 32, 20, 0.5f) && ok;
         ok = run_case(device, "attn_c400h400", 400, 400, 0.176777f) && ok;
+        ok = run_case(device, "attn_c400h400_scale2", 400, 400, 2.0f) && ok;
         if (!ok) return 1;
         std::printf("RK3588 Softmax tests: ok\n");
         return 0;

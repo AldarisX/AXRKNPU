@@ -274,7 +274,14 @@ void append_fp32_to_fp16_convert(Program& program,
     ProgramAccess::append(program, base_task(std::move(body), 0x18u));
 }
 
-void encode_activation(Program& program, const ActivationJob& job) {
+namespace {
+
+struct ActivationAddresses {
+    std::uint64_t input = 0;
+    std::uint64_t output = 0;
+};
+
+ActivationAddresses activation_addresses(const ActivationJob& job) {
     if (job.input == nullptr || job.output == nullptr) {
         throw Error(ErrorCode::InvalidArgument,
                     "RK3588 activation buffers are required");
@@ -299,21 +306,39 @@ void encode_activation(Program& program, const ActivationJob& job) {
         throw Error(ErrorCode::Unsupported,
                     "RK3588 sigmoid buffer is outside the 32-bit command window");
     }
+    return ActivationAddresses{input_address, output_address};
+}
+
+void append_activation_impl(Program& program, const ActivationJob& job,
+                            const ActivationAddresses& addresses) {
+    ProgramAccess::retain(program, *job.input);
+    ProgramAccess::retain(program, *job.output);
+    ProgramAccess::append(
+        program,
+        base_task(build_sigmoid_body(addresses.input, addresses.output, job.h,
+                                     job.w, job.c),
+                  0x18u));
+}
+
+}  // namespace
+
+void append_activation_task(Program& program, const ActivationJob& job) {
+    const ActivationAddresses addresses = activation_addresses(job);
+    ProgramAccess::state(program).job_flags = 1u;
+    append_activation_impl(program, job, addresses);
+}
+
+void encode_activation(Program& program, const ActivationJob& job) {
+    const ActivationAddresses addresses = activation_addresses(job);
     // Programs that touch the DPU LUT use PC-only submission on the vendor
     // runtime (flags 0x1); pairing the 0x30 S_POINTER values with ping-pong
     // submission hangs once another task follows the LUT task.
     ProgramAccess::state(program).job_flags = 1u;
     // The LUT loader task writes 16 scratch bytes; the sigmoid task
     // overwrites the whole output afterwards, so the output is a safe scratch.
-    append_lut_loader(program, output_address,
+    append_lut_loader(program, addresses.output,
                       job.op == ActivationOp::Exp ? kExpLut : kSigmoidLut);
-    ProgramAccess::retain(program, *job.input);
-    ProgramAccess::retain(program, *job.output);
-    ProgramAccess::append(
-        program,
-        base_task(build_sigmoid_body(input_address, output_address, job.h,
-                                     job.w, job.c),
-                  0x18u));
+    append_activation_impl(program, job, addresses);
 }
 
 }  // namespace rknpu::arch::rk3588

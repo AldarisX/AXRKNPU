@@ -59,6 +59,9 @@ struct ProgramState {
     // Upper bound on NPU cores used for parallel groups; 0 means the
     // architecture's core count. Setting 1 disables multi-core dispatch.
     std::uint32_t core_limit = 0;
+    // Small retained scratch area used as the DPU/RDMA dummy destination by
+    // the per-core LUT loader tasks of parallel convolutions.
+    Buffer lut_scratch;
 };
 
 struct ProgramAccess {
@@ -91,11 +94,27 @@ struct ProgramAccess {
         }
     }
 
+    // A parallel group immediately after a PPU task would make the preceding
+    // serial slice end in that PPU. The driver requires a cleanup reset after
+    // a slice whose final task is a PPU, which costs about 100 ms. Keep the
+    // next operator serial in that case and let a later operator parallelize.
+    static bool can_begin_parallel(Program& program);
+    // Return the 32-bit DMA address of a lazily allocated scratch buffer with
+    // at least slots*slot_bytes bytes. Kept on ProgramState so the buffer
+    // lives as long as the Program.
+    static std::uint64_t lut_scratch_address(Program& program,
+                                            std::uint32_t slots,
+                                            std::uint32_t slot_bytes);
+
     // Mark every task appended until the matching end_parallel() as a member
     // of one independent group. The caller must guarantee the tasks write
     // disjoint data and do not read each other's output.
     static std::uint32_t begin_parallel(Program& program) {
         ProgramState& program_state = state(program);
+        if (!can_begin_parallel(program)) {
+            program_state.active_parallel_group = 0;
+            return 0;
+        }
         const std::uint32_t id = ++program_state.next_parallel_group;
         if (id == 0) {
             throw Error(ErrorCode::InvalidState,

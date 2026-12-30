@@ -10,6 +10,10 @@ void encode_elementwise(Program& program, const ElementwiseJob& job);
 void encode_concat(Program& program, const ConcatJob& job);
 void encode_split(Program& program, const SplitJob& job);
 void encode_activation(Program& program, const ActivationJob& job);
+// Append only the activation task; the caller supplies any preceding LUT
+// loader (used when several channel bands share one parallel group and all
+// loaders must precede the activation tasks).
+void append_activation_task(Program& program, const ActivationJob& job);
 void encode_pool2d(Program& program, const Pool2dJob& job);
 void encode_upsample(Program& program, const UpsampleJob& job);
 void encode_conv2d(Program& program, const Conv2dJob& job);

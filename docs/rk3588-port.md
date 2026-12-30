@@ -1,6 +1,6 @@
 # RK3588 NPU 后端适配记录
 
-更新日期：2026-12-29。
+更新日期：2026-12-30。
 
 ## 1. 结论与边界
 
@@ -37,7 +37,11 @@
   `Program::submit` 把并行组轮询分配到 1/2/3 个核（`Program::set_core_limit`
   可限制核数，1 表示禁用），每个核内是一条以终止 tail 结尾的独立 PC 链，
   组与组/串行任务之间用同步 ioctl 屏障隔离依赖。当前 MatMul 的 M tile、
-  concat 的输入段和 split 的输出段标记为并行组。
+  concat 的输入段、split 的输出段、卷积 band/tile、attention 的
+  FeatureToNormal/NormalToFeature 和 Softmax 的逐元素通道带均标记为并行组。
+  并行调度带 PPU 边界保护：若上一条任务设置了 `reset_after_submit`（PPU），
+  下一次 `begin_parallel` 不会开启并行组，而是留在串行切片中，避免切片以
+  PPU 结尾导致约 100 ms 的驱动复位；后续算子仍可正常并行。
 - FP16 DPU+DPU_RDMA 逐元素（实机验证）：同形状 `Add/Sub/Mul/Max`，
   feature 使用独立的 W/H 字段（`H`/`W` 各 ≤8192），`EW_CFG` 由 add/sub/max
   的 ALU 码和 mul 的乘法路径组成，要求 `C%8==0`、`C<=4096`。
@@ -62,6 +66,13 @@
   depthwise 在单 band 放不下时按 32/32/16 通道 tile 拆分，共用 band 计划；
   输出平面按 8 通道 Feature 存储，要求输出 `H*W` 为 4 倍数（C3 还要求
   `W%8==0`）。C=80、C=128 等 `DATA_SIZE1` 高位按 `(C-1)&0x3f` 编码。
+  多 band/tile 任务会进入并行组；融合 SiLU 时为每个参与核各复制一条 LUT
+  loader（共 3 条，使用独立 scratch 槽），loader 排在同一并行组最前面，
+  保证各核先加载 LUT 再执行 band；最后的 FP32→FP16 转换仍在组外串行。
+  稠密卷积在 `kernel>1`、`N>=128` 且空间 band 数不超过 2 时，会把输出通道
+  按 16 通道权重组分到最多 3 个均衡 tile（权重、bias、FP32/FP16 输出指针
+  按 `c0` 偏移），并按 band 轮转 tile 顺序以改善 3 核轮询均衡；其他层保持
+  单个输出通道 tile。无收益的 MatMul B 打包并行化已实测排除。
 - RK3588 MaxPool（PPU）与最近邻 2× Upsample（DPU unpooling）（实机验证）：
   MaxPool 支持带 padding 的 k3/k5 等形状，W=20 的 5×5 s1 p2 会拆成两个
   strip 并带 notch；Upsample 支持 `[C][H][W]` 的多通道形状。
@@ -79,7 +90,11 @@
   显式 surface stride Address，无需 4 像素对齐）、广播 Add/Mul、Exp LUT、
   Mul 平方、chained depthwise 3×3 行求和（4 像素对齐）以及广播 Div；
   row0 通过 RDMA surface-notch 收集为紧凑 `[C]` 向量。`C=400,H=400,
-  scale=0.176777` 最大误差约 8e-5；H=4/8/12/20 也通过。
+  scale=0.176777` 最大误差约 8e-5；H=4/8/12/20 也通过。`scale/2` 舍入为
+  1.0 时跳过全量 Mul（YOLO q_scaled 路径）。C>=96 且 H>=16 时，广播 Add/Mul、
+  Exp 和平方/Div 等全量逐元素阶段把通道拆成最多 3 个 C2=8 对齐的带，逐阶段
+  放入并行组；Exp 的 loader 仍排在所有激活任务之前。独立 C400×H400 计时由
+  约 2.8 ms 降到约 1.9 ms（同机同轮），输出误差不变。
 - RK3588 Feature↔normal / transpose / MatMul B 打包（实机验证）：
   feature_to_normal 按 token 用 RDMA surface notch 收集 C 个通道；
   normal_to_feature 按 8 通道组用 RDMA line notch 跳过正常行剩余通道；
@@ -191,12 +206,14 @@ ctest --test-dir build --output-on-failure
   k3s1p1 20×20 SiLU）、`c256n256`（256→256 k3s1p1 20×20 SiLU），以及
   host-weight 单块/分块用例 `raw_dense_silu`、`raw_dw_silu`、`raw_tiled_silu`
   （C=256,N=16,H=32,W=72,k3s2，触发 {128,128} 分块）和 `raw_tiled`，均 0
-  mismatch。`tests/test_architecture` 同时验证两端的通道分块计划与尺寸查询。
+  mismatch。`rk3588_conv_parallel` 另验证 64×64×64→64 k3s1p1 SiLU 卷积在
+  1 核与 3 核下逐元素差为 0，以及 MaxPool(PPU)→多 band 卷积的串行/并行
+  边界无差异。`tests/test_architecture` 同时验证两端的通道分块计划与尺寸查询。
 - `rk3588_pool_upsample`：通过，MaxPool（8×8×32 k5s1p2、20×20×64 k5s1p2、
   12×12×32 k3s1p1）与 Upsample（4×4×32、6×8×16、20×20×64）均 0 mismatch。
 - `rk3588_softmax`：通过，C=16/H=4、8、12、20，C=32/H=20/scale=0.5，
-  C=400/H=400/scale=0.176777，均 0 mismatch；attention 尺寸最大误差约
-  8e-5，其余约 1e-3。
+  C=400/H=400/scale=0.176777 与 scale=2，均 0 mismatch；attention 尺寸
+  最大误差约 8e-5（scale=2 约 1.7e-3），其余约 1e-3。
 - `rk3588_layout_transforms`：通过，F2N/N2F 在 C=32/64/400、T=400 上
   0 mismatch；B 打包 `N=400,K=32` 与 `N=64,K=400` 与 host 打包逐 word
   一致；transpose `C=64,T=400` 与 `C=400,T=400` 均 0 mismatch。

@@ -7,9 +7,11 @@
 //                multiple of four pixels;
 //   * shift:     compact row max -> EW Sub(0, max) -> per-channel broadcast
 //                Add of the negated max;
-//   * exp:       per-channel broadcast Mul by scale/2, Exp LUT activation,
-//                same-shape Mul to square the half exponent (extends the LUT
-//                range from ~6.3 to ~12.6);
+//   * exp:       per-channel broadcast Mul by scale/2 (skipped when the
+//                rounded multiplier is exactly 1.0, as with the YOLO
+//                q_scaled path), Exp LUT activation, same-shape Mul to
+//                square the half exponent (extends the LUT range from ~6.3
+//                to ~12.6);
 //   * row sum:   chained depthwise 3x3 conv (ones in the centre column,
 //                stride 3, left/right pad 1) with zero bottom padding;
 //   * divide:    compact row sum -> per-channel broadcast Div.
@@ -19,6 +21,7 @@
 #include "arch/rk3588/encoders.hpp"
 
 #include "arch/fp16.hpp"
+#include "arch/rk3588/activation_tables.hpp"
 #include "arch/rk3588/layout.hpp"
 #include "access.hpp"
 #include "program_internal.hpp"
@@ -79,6 +82,29 @@ std::vector<ReductionStage> make_stages(std::uint32_t h) {
     return stages;
 }
 
+struct ChannelBand {
+    std::uint32_t c0 = 0;
+    std::uint32_t ct = 0;
+};
+
+// Split channels into at most three bands whose boundaries are multiples of
+// eight, matching the C2=8 Feature storage.  Small problems stay serial.
+std::vector<ChannelBand> make_channel_bands(std::uint32_t c) {
+    std::vector<ChannelBand> bands;
+    if (c < 96u || c % 8u != 0u) return bands;
+    const std::uint32_t units = c / 8u;
+    const std::uint32_t count = std::min<std::uint32_t>(3u, units);
+    if (count < 2u) return bands;
+    std::uint32_t c0 = 0;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const std::uint32_t u =
+            units / count + (i < units % count ? 1u : 0u);
+        bands.push_back(ChannelBand{c0, u * 8u});
+        c0 += u * 8u;
+    }
+    return bands;
+}
+
 }  // namespace
 
 void encode_softmax(Program& program, const SoftmaxJob& job) {
@@ -128,6 +154,25 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
 
     const std::vector<ReductionStage> max_stages = make_max_stages(h);
     const std::vector<ReductionStage> sum_stages = make_stages(h);
+    const std::vector<ChannelBand> channel_bands = make_channel_bands(c);
+    const bool parallel_bands = !channel_bands.empty() && h >= 16u;
+
+    // Feature views start at a C2=8 plane boundary; compact per-channel
+    // vectors use a plain FP16 offset.
+    auto feature_view = [](const Buffer& buffer, std::uint32_t c0,
+                           std::uint32_t ct, std::uint32_t hh) {
+        const std::uint64_t offset =
+            static_cast<std::uint64_t>(c0 / 8u) * hh * 16u;
+        const std::uint64_t bytes =
+            static_cast<std::uint64_t>(ct) * hh * 2u;
+        return DeviceAccess::view(buffer, offset, bytes);
+    };
+    auto vector_view = [](const Buffer& buffer, std::uint32_t c0,
+                          std::uint32_t ct) {
+        return DeviceAccess::view(buffer,
+                                  static_cast<std::uint64_t>(c0) * 2u,
+                                  static_cast<std::uint64_t>(ct) * 2u);
+    };
 
     // ---- row max ----------------------------------------------------------
     Buffer max_current = *job.input;
@@ -176,7 +221,25 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
 
     // ---- shift, scale/2, exp, square -------------------------------------
     Buffer shifted = alloc_raw(feature_bytes);
-    {
+    if (parallel_bands) {
+        ParallelScope parallel(program);
+        for (const ChannelBand& band : channel_bands) {
+            Buffer input =
+                feature_view(*job.input, band.c0, band.ct, h);
+            Buffer neg = vector_view(neg_max, band.c0, band.ct);
+            Buffer output = feature_view(shifted, band.c0, band.ct, h);
+            ElementwiseJob add;
+            add.input_a = &input;
+            add.input_b = &neg;
+            add.output = &output;
+            add.h = h;
+            add.w = 1;
+            add.c = band.ct;
+            add.op = ElementwiseOp::Add;
+            add.broadcast_b = true;
+            encode_elementwise(program, add);
+        }
+    } else {
         ElementwiseJob add;
         add.input_a = job.input;
         add.input_b = &neg_max;
@@ -188,27 +251,73 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
         add.broadcast_b = true;
         encode_elementwise(program, add);
     }
-    Buffer half_vec = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
-    {
-        const std::uint16_t half = arch::f32_to_f16(job.scale * 0.5f);
+    Buffer shifted_half = shifted;
+    const std::uint16_t half = arch::f32_to_f16(job.scale * 0.5f);
+    if (half != 0x3c00u) {
+        Buffer half_vec = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
         std::vector<std::uint16_t> values(c, half);
         half_vec.write(values.data(), values.size() * 2u);
-    }
-    Buffer shifted_half = alloc_raw(feature_bytes);
-    {
-        ElementwiseJob mul;
-        mul.input_a = &shifted;
-        mul.input_b = &half_vec;
-        mul.output = &shifted_half;
-        mul.h = h;
-        mul.w = 1;
-        mul.c = c;
-        mul.op = ElementwiseOp::Mul;
-        mul.broadcast_b = true;
-        encode_elementwise(program, mul);
+        shifted_half = alloc_raw(feature_bytes);
+        if (parallel_bands) {
+            ParallelScope parallel(program);
+            for (const ChannelBand& band : channel_bands) {
+                Buffer input =
+                    feature_view(shifted, band.c0, band.ct, h);
+                Buffer scale = vector_view(half_vec, band.c0, band.ct);
+                Buffer output =
+                    feature_view(shifted_half, band.c0, band.ct, h);
+                ElementwiseJob mul;
+                mul.input_a = &input;
+                mul.input_b = &scale;
+                mul.output = &output;
+                mul.h = h;
+                mul.w = 1;
+                mul.c = band.ct;
+                mul.op = ElementwiseOp::Mul;
+                mul.broadcast_b = true;
+                encode_elementwise(program, mul);
+            }
+        } else {
+            ElementwiseJob mul;
+            mul.input_a = &shifted;
+            mul.input_b = &half_vec;
+            mul.output = &shifted_half;
+            mul.h = h;
+            mul.w = 1;
+            mul.c = c;
+            mul.op = ElementwiseOp::Mul;
+            mul.broadcast_b = true;
+            encode_elementwise(program, mul);
+        }
     }
     Buffer exp_half = alloc_raw(feature_bytes);
-    {
+    if (parallel_bands) {
+        std::vector<Buffer> inputs;
+        std::vector<Buffer> outputs;
+        inputs.reserve(channel_bands.size());
+        outputs.reserve(channel_bands.size());
+        for (const ChannelBand& band : channel_bands) {
+            inputs.push_back(feature_view(shifted_half, band.c0, band.ct, h));
+            outputs.push_back(feature_view(exp_half, band.c0, band.ct, h));
+        }
+        ParallelScope parallel(program);
+        // All loaders precede the activation tasks so every core that runs an
+        // activation has already loaded the same Exp table.
+        for (const Buffer& output : outputs) {
+            append_lut_loader(program, BufferAccess::dma_address(output),
+                              kExpLut);
+        }
+        for (std::size_t i = 0; i < channel_bands.size(); ++i) {
+            ActivationJob activation;
+            activation.input = &inputs[i];
+            activation.output = &outputs[i];
+            activation.h = h;
+            activation.w = 1;
+            activation.c = channel_bands[i].ct;
+            activation.op = ActivationOp::Exp;
+            append_activation_task(program, activation);
+        }
+    } else {
         ActivationJob activation;
         activation.input = &shifted_half;
         activation.output = &exp_half;
@@ -219,7 +328,22 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
         encode_activation(program, activation);
     }
     Buffer exp_buf = alloc_raw(feature_bytes);
-    {
+    if (parallel_bands) {
+        ParallelScope parallel(program);
+        for (const ChannelBand& band : channel_bands) {
+            Buffer input = feature_view(exp_half, band.c0, band.ct, h);
+            Buffer output = feature_view(exp_buf, band.c0, band.ct, h);
+            ElementwiseJob square;
+            square.input_a = &input;
+            square.input_b = &input;
+            square.output = &output;
+            square.h = h;
+            square.w = 1;
+            square.c = band.ct;
+            square.op = ElementwiseOp::Mul;
+            encode_elementwise(program, square);
+        }
+    } else {
         ElementwiseJob square;
         square.input_a = &exp_half;
         square.input_b = &exp_half;
@@ -277,7 +401,24 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
                                  sum_h, c, 0, BufferAccess::dma_address(sum_vec));
 
     // ---- divide -----------------------------------------------------------
-    {
+    if (parallel_bands) {
+        ParallelScope parallel(program);
+        for (const ChannelBand& band : channel_bands) {
+            Buffer input = feature_view(exp_buf, band.c0, band.ct, h);
+            Buffer sum = vector_view(sum_vec, band.c0, band.ct);
+            Buffer output = feature_view(*job.output, band.c0, band.ct, h);
+            ElementwiseJob div;
+            div.input_a = &input;
+            div.input_b = &sum;
+            div.output = &output;
+            div.h = h;
+            div.w = 1;
+            div.c = band.ct;
+            div.op = ElementwiseOp::Div;
+            div.broadcast_b = true;
+            encode_elementwise(program, div);
+        }
+    } else {
         ElementwiseJob div;
         div.input_a = &exp_buf;
         div.input_b = &sum_vec;
