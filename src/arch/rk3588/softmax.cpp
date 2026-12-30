@@ -105,6 +105,7 @@ std::vector<ChannelBand> make_channel_bands(std::uint32_t c) {
     return bands;
 }
 
+
 }  // namespace
 
 void encode_softmax(Program& program, const SoftmaxJob& job) {
@@ -174,55 +175,97 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
                                   static_cast<std::uint64_t>(ct) * 2u);
     };
 
-    // ---- row max ----------------------------------------------------------
-    Buffer max_current = *job.input;
-    std::uint32_t max_h = h;
-    for (const ReductionStage& stage : max_stages) {
-        Buffer next = alloc_raw(static_cast<std::uint64_t>(c) * stage.h_out * 2u);
-        Pool2dJob pool;
-        pool.input = &max_current;
-        pool.output = &next;
-        pool.h = stage.h_in;
-        pool.w = 1;
-        pool.c = c;
-        pool.kernel_h = 8;
-        pool.kernel_w = 1;
-        pool.stride_h = 8;
-        pool.stride_w = 1;
-        pool.pad_top = 0;
-        pool.pad_bottom = stage.pad_bottom;
-        pool.pad_left = 0;
-        pool.pad_right = 0;
-        pool.mode = PoolMode::Max;
-        encode_pool2d(program, pool);
-        max_current = next;
-        max_h = stage.h_out;
-    }
-    Buffer max_vec = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
-    append_feature_row_to_normal(program, BufferAccess::dma_address(max_current),
-                                 max_h, c, 0, BufferAccess::dma_address(max_vec));
-    Buffer zero_vec = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
+    // With three bands on three cores, ordering all three band tasks of
+    // each stage together keeps one band's whole PPU max chain on one core.
+    // The chain ends with the band's row gather, negative max and shift Add,
+    // so the final task is a DPU task (no PPU reset) and no extra barrier is
+    // needed.  Other core limits keep the existing serial-max + parallel-EW
+    // path because cores would not preserve the band chain.
+    std::uint32_t effective_cores = 1u;
     {
-        std::vector<std::uint16_t> zeros(c, 0u);
-        zero_vec.write(zeros.data(), zeros.size() * 2u);
+        const auto device_state = ProgramAccess::state(program).device;
+        if (device_state && device_state->architecture) {
+            const std::uint32_t profile_cores =
+                device_state->architecture->profile().cores;
+            const std::uint32_t limit =
+                ProgramAccess::state(program).core_limit;
+            effective_cores =
+                limit == 0u
+                    ? profile_cores
+                    : std::min(profile_cores, std::max(1u, limit));
+        }
     }
-    Buffer neg_max = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
-    {
-        ElementwiseJob sub;
-        sub.input_a = &zero_vec;
-        sub.input_b = &max_vec;
-        sub.output = &neg_max;
-        sub.h = 1;
-        sub.w = 1;
-        sub.c = c;
-        sub.op = ElementwiseOp::Sub;
-        encode_elementwise(program, sub);
-    }
+    const bool fused_max =
+        parallel_bands && effective_cores == 3u &&
+        ProgramAccess::can_begin_parallel(program);
 
-    // ---- shift, scale/2, exp, square -------------------------------------
-    Buffer shifted = alloc_raw(feature_bytes);
-    if (parallel_bands) {
+    Buffer neg_max;
+    Buffer shifted;
+    if (fused_max) {
         ParallelScope parallel(program);
+        Buffer max_current = *job.input;
+        std::uint32_t max_h = h;
+        for (const ReductionStage& stage : max_stages) {
+            Buffer next =
+                alloc_raw(static_cast<std::uint64_t>(c) * stage.h_out * 2u);
+            for (const ChannelBand& band : channel_bands) {
+                Buffer input =
+                    feature_view(max_current, band.c0, band.ct, stage.h_in);
+                Buffer output =
+                    feature_view(next, band.c0, band.ct, stage.h_out);
+                Pool2dJob pool;
+                pool.input = &input;
+                pool.output = &output;
+                pool.h = stage.h_in;
+                pool.w = 1;
+                pool.c = band.ct;
+                pool.kernel_h = 8;
+                pool.kernel_w = 1;
+                pool.stride_h = 8;
+                pool.stride_w = 1;
+                pool.pad_top = 0;
+                pool.pad_bottom = stage.pad_bottom;
+                pool.pad_left = 0;
+                pool.pad_right = 0;
+                pool.mode = PoolMode::Max;
+                encode_pool2d(program, pool);
+            }
+            max_current = next;
+            max_h = stage.h_out;
+        }
+
+        Buffer max_vec = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
+        for (const ChannelBand& band : channel_bands) {
+            Buffer feature =
+                feature_view(max_current, band.c0, band.ct, max_h);
+            Buffer vector = vector_view(max_vec, band.c0, band.ct);
+            append_feature_row_to_normal(
+                program, BufferAccess::dma_address(feature), max_h,
+                band.ct, 0, BufferAccess::dma_address(vector));
+        }
+
+        Buffer zero_vec = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
+        {
+            std::vector<std::uint16_t> zeros(c, 0u);
+            zero_vec.write(zeros.data(), zeros.size() * 2u);
+        }
+        neg_max = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
+        for (const ChannelBand& band : channel_bands) {
+            Buffer zero = vector_view(zero_vec, band.c0, band.ct);
+            Buffer max = vector_view(max_vec, band.c0, band.ct);
+            Buffer neg = vector_view(neg_max, band.c0, band.ct);
+            ElementwiseJob sub;
+            sub.input_a = &zero;
+            sub.input_b = &max;
+            sub.output = &neg;
+            sub.h = 1;
+            sub.w = 1;
+            sub.c = band.ct;
+            sub.op = ElementwiseOp::Sub;
+            encode_elementwise(program, sub);
+        }
+
+        shifted = alloc_raw(feature_bytes);
         for (const ChannelBand& band : channel_bands) {
             Buffer input =
                 feature_view(*job.input, band.c0, band.ct, h);
@@ -240,17 +283,86 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
             encode_elementwise(program, add);
         }
     } else {
-        ElementwiseJob add;
-        add.input_a = job.input;
-        add.input_b = &neg_max;
-        add.output = &shifted;
-        add.h = h;
-        add.w = 1;
-        add.c = c;
-        add.op = ElementwiseOp::Add;
-        add.broadcast_b = true;
-        encode_elementwise(program, add);
+        Buffer max_current = *job.input;
+        std::uint32_t max_h = h;
+        for (const ReductionStage& stage : max_stages) {
+            Buffer next =
+                alloc_raw(static_cast<std::uint64_t>(c) * stage.h_out * 2u);
+            Pool2dJob pool;
+            pool.input = &max_current;
+            pool.output = &next;
+            pool.h = stage.h_in;
+            pool.w = 1;
+            pool.c = c;
+            pool.kernel_h = 8;
+            pool.kernel_w = 1;
+            pool.stride_h = 8;
+            pool.stride_w = 1;
+            pool.pad_top = 0;
+            pool.pad_bottom = stage.pad_bottom;
+            pool.pad_left = 0;
+            pool.pad_right = 0;
+            pool.mode = PoolMode::Max;
+            encode_pool2d(program, pool);
+            max_current = next;
+            max_h = stage.h_out;
+        }
+        Buffer max_vec = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
+        append_feature_row_to_normal(
+            program, BufferAccess::dma_address(max_current), max_h, c, 0,
+            BufferAccess::dma_address(max_vec));
+        Buffer zero_vec = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
+        {
+            std::vector<std::uint16_t> zeros(c, 0u);
+            zero_vec.write(zeros.data(), zeros.size() * 2u);
+        }
+        neg_max = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
+        {
+            ElementwiseJob sub;
+            sub.input_a = &zero_vec;
+            sub.input_b = &max_vec;
+            sub.output = &neg_max;
+            sub.h = 1;
+            sub.w = 1;
+            sub.c = c;
+            sub.op = ElementwiseOp::Sub;
+            encode_elementwise(program, sub);
+        }
+
+        // ---- shift, scale/2, exp, square ---------------------------------
+        shifted = alloc_raw(feature_bytes);
+        if (parallel_bands) {
+            ParallelScope parallel(program);
+            for (const ChannelBand& band : channel_bands) {
+                Buffer input =
+                    feature_view(*job.input, band.c0, band.ct, h);
+                Buffer neg = vector_view(neg_max, band.c0, band.ct);
+                Buffer output = feature_view(shifted, band.c0, band.ct, h);
+                ElementwiseJob add;
+                add.input_a = &input;
+                add.input_b = &neg;
+                add.output = &output;
+                add.h = h;
+                add.w = 1;
+                add.c = band.ct;
+                add.op = ElementwiseOp::Add;
+                add.broadcast_b = true;
+                encode_elementwise(program, add);
+            }
+        } else {
+            ElementwiseJob add;
+            add.input_a = job.input;
+            add.input_b = &neg_max;
+            add.output = &shifted;
+            add.h = h;
+            add.w = 1;
+            add.c = c;
+            add.op = ElementwiseOp::Add;
+            add.broadcast_b = true;
+            encode_elementwise(program, add);
+        }
     }
+
     Buffer shifted_half = shifted;
     const std::uint16_t half = arch::f32_to_f16(job.scale * 0.5f);
     if (half != 0x3c00u) {

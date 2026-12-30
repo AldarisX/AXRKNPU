@@ -38,8 +38,9 @@
   可限制核数，1 表示禁用），每个核内是一条以终止 tail 结尾的独立 PC 链，
   组与组/串行任务之间用同步 ioctl 屏障隔离依赖。当前 MatMul 的 M tile、
   concat 的输入段、split 的输出段、卷积 band/tile、attention 的
-  FeatureToNormal/NormalToFeature、Softmax 的逐元素通道带、大尺寸逐元素
-  算子、Upsample 的通道组以及大 MatMul B 打包的数据拷贝均标记为并行组。
+  FeatureToNormal/NormalToFeature、Softmax 的逐元素通道带、Softmax 行 max
+  的同核通道链、大尺寸逐元素算子、Upsample 的通道组以及大 MatMul B 打包
+  的数据拷贝均标记为并行组。
   并行调度带 PPU 边界保护：若上一条任务设置了 `reset_after_submit`（PPU），
   下一次 `begin_parallel` 不会开启并行组，而是留在串行切片中，避免切片以
   PPU 结尾导致约 100 ms 的驱动复位；后续算子仍可正常并行。
@@ -100,8 +101,13 @@
   scale=0.176777` 最大误差约 8e-5；H=4/8/12/20 也通过。`scale/2` 舍入为
   1.0 时跳过全量 Mul（YOLO q_scaled 路径）。C>=96 且 H>=16 时，广播 Add/Mul、
   Exp 和平方/Div 等全量逐元素阶段把通道拆成最多 3 个 C2=8 对齐的带，逐阶段
-  放入并行组；Exp 的 loader 仍排在所有激活任务之前。独立 C400×H400 计时由
-  约 2.8 ms 降到约 1.9 ms（同机同轮），输出误差不变。
+  放入并行组；Exp 的 loader 仍排在所有激活任务之前。有效核数为 3 时，行 max
+  的每个阶段按“阶段优先、通道带次之”排进同一个并行组，使每个核拿到同一
+  通道带的完整 PPU max 链，链尾接该通道带的 row gather、负 max 和 shift
+  Add；切片末尾是非 PPU 的 shift Add，因此不触发 PPU 复位，也不增加阶段
+  屏障。depthwise 行求和与最终 Div 的同核链方案实测因任务过多而回退，保持
+  行求和串行、Div 仍按通道带并行。独立 C400×H400 计时在本轮开始时约
+  1.9 ms，融合行 max 后约 1.5 ms，输出误差不变。
 - RK3588 Feature↔normal / transpose / MatMul B 打包（实机验证）：
   feature_to_normal 按 token 用 RDMA surface notch 收集 C 个通道；
   normal_to_feature 按 8 通道组用 RDMA line notch 跳过正常行剩余通道；
@@ -225,7 +231,8 @@ ctest --test-dir build --output-on-failure
   `20x20x64` 覆盖 Upsample 通道组并行路径。
 - `rk3588_softmax`：通过，C=16/H=4、8、12、20，C=32/H=20/scale=0.5，
   C=400/H=400/scale=0.176777 与 scale=2，均 0 mismatch；attention 尺寸
-  最大误差约 8e-5（scale=2 约 1.7e-3），其余约 1e-3。
+  最大误差约 8e-5（scale=2 约 1.7e-3），其余约 1e-3。C=400 用例同时覆盖
+  行 max 的三核同核链并行路径。
 - `rk3588_layout_transforms`：通过，F2N/N2F 在 C=32/64/400、T=400 上
   0 mismatch；B 打包 `N=400,K=32` 与 `N=64,K=400` 与 host 打包逐 word
   一致；transpose `C=64,T=400` 与 `C=400,T=400` 均 0 mismatch。后者覆盖

@@ -1,7 +1,7 @@
 # AXRKNPU — 多 SoC RKNPU 通用算子库（RK3566 与 RK3588 均已实机验证）
 
 最后更新：2026-12-30。
-当前状态：**算子库开发中**；RK3566/RK3568 后端与新增 RK3588 后端均已实现主要算子；RK3588 已在实机验证（Orange Pi 5 Plus，rknpu 0.9.8），RK3566 的原有验证保持不变。RK3588 覆盖 C2=8 host 布局、FP16 MatMul（含 native-A K%16/N%8 补齐与三核并行）、逐元素 Add/Sub/Mul/Div/Max 与广播（含大尺寸通道并行）、Concat/Split、dense/depthwise/C3 卷积（含 band/tile、单/双 band 大输出通道切分和大输出转换的并行）、MaxPool、Upsample（通道组并行）、LUT Sigmoid/SiLU/Exp、Softmax（含逐元素阶段通道并行）、layout 变换、MatMul B 打包（大打包并行）和 1/2/3 核调度；yolo.cpp 的 RKNPU 后端已端到端验证 YOLOv8/YOLO11/YOLO26 共 9 个模型，后端不含 SoC 分支。只读监控工具 `rknpu_top` 及真实利用率需 root 读取 debugfs（见 [docs/npu-monitor.md](docs/npu-monitor.md)）。
+当前状态：**算子库开发中**；RK3566/RK3568 后端与新增 RK3588 后端均已实现主要算子；RK3588 已在实机验证（Orange Pi 5 Plus，rknpu 0.9.8），RK3566 的原有验证保持不变。RK3588 覆盖 C2=8 host 布局、FP16 MatMul（含 native-A K%16/N%8 补齐与三核并行）、逐元素 Add/Sub/Mul/Div/Max 与广播（含大尺寸通道并行）、Concat/Split、dense/depthwise/C3 卷积（含 band/tile、单/双 band 大输出通道切分和大输出转换的并行）、MaxPool、Upsample（通道组并行）、LUT Sigmoid/SiLU/Exp、Softmax（含行 max 与逐元素阶段通道并行）、layout 变换、MatMul B 打包（大打包并行）和 1/2/3 核调度；yolo.cpp 的 RKNPU 后端已端到端验证 YOLOv8/YOLO11/YOLO26 共 9 个模型，后端不含 SoC 分支。只读监控工具 `rknpu_top` 及真实利用率需 root 读取 debugfs（见 [docs/npu-monitor.md](docs/npu-monitor.md)）。
 
 **精度范围**：本库不提供通用 FP32 算子、FP32 张量输出或 FP32 测试；公开特征/矩阵算子使用 FP16。文档中的 FP32 仅指硬件必需的累加、Conv 静态 bias、LUT 内部中间缓冲、host 打包/参考转换边界。
 
