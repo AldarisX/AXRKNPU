@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <vector>
 
 namespace rknpu::arch::rk3588 {
@@ -636,47 +637,6 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
             }
         }
     }
-    Buffer exp_buf = alloc_raw(feature_bytes);
-    if (parallel_bands) {
-        std::vector<Buffer> inputs;
-        std::vector<Buffer> outputs;
-        inputs.reserve(channel_bands.size());
-        outputs.reserve(channel_bands.size());
-        for (const ChannelBand& band : channel_bands) {
-            inputs.push_back(feature_view(shifted_half, band.c0, band.ct, h));
-            outputs.push_back(feature_view(exp_buf, band.c0, band.ct, h));
-        }
-        ParallelScope parallel(program);
-        // All loaders precede the activation tasks so every core that runs an
-        // activation has already loaded the same Exp2 table.
-        for (const Buffer& output : outputs) {
-            append_lut_loader(program, BufferAccess::dma_address(output),
-                              exp2_lut::kStorage.values);
-        }
-        for (std::size_t i = 0; i < channel_bands.size(); ++i) {
-            ActivationJob activation;
-            activation.input = &inputs[i];
-            activation.output = &outputs[i];
-            activation.h = h;
-            activation.w = 1;
-            activation.c = channel_bands[i].ct;
-            activation.op = ActivationOp::Exp;
-            append_activation_task(program, activation);
-        }
-    } else {
-        ProgramAccess::state(program).job_flags = 1u;
-        append_lut_loader(program, BufferAccess::dma_address(exp_buf),
-                          exp2_lut::kStorage.values);
-        ActivationJob activation;
-        activation.input = &shifted_half;
-        activation.output = &exp_buf;
-        activation.h = h;
-        activation.w = 1;
-        activation.c = c;
-        activation.op = ActivationOp::Exp;
-        append_activation_task(program, activation);
-    }
-
     // ---- row sum ----------------------------------------------------------
     constexpr std::uint32_t kKernel = kSumKernel;
     constexpr std::uint32_t kCenter = (kKernel - 1u) / 2u;
@@ -756,6 +716,59 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
     }
     Buffer sum_vec = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
     ProgramAccess::retain(program, sum_vec);
+
+    // The Exp2 LUT loader/activation tasks and the fused row-sum/divide tasks
+    // all have per-band dependencies, so on the fused path they share one
+    // parallel group: each core runs its loader, activation, sum stages,
+    // gather and Div without an intermediate group barrier.
+    Buffer exp_buf = alloc_raw(feature_bytes);
+    std::unique_ptr<ParallelScope> merged_scope;
+    if (fused_sum) {
+        merged_scope = std::make_unique<ParallelScope>(program);
+    }
+    if (parallel_bands) {
+        std::vector<Buffer> inputs;
+        std::vector<Buffer> outputs;
+        inputs.reserve(channel_bands.size());
+        outputs.reserve(channel_bands.size());
+        for (const ChannelBand& band : channel_bands) {
+            inputs.push_back(feature_view(shifted_half, band.c0, band.ct, h));
+            outputs.push_back(feature_view(exp_buf, band.c0, band.ct, h));
+        }
+        std::unique_ptr<ParallelScope> exp_scope;
+        if (!merged_scope) {
+            exp_scope = std::make_unique<ParallelScope>(program);
+        }
+        // All loaders precede the activation tasks so every core that runs an
+        // activation has already loaded the same Exp2 table.
+        for (const Buffer& output : outputs) {
+            append_lut_loader(program, BufferAccess::dma_address(output),
+                              exp2_lut::kStorage.values);
+        }
+        for (std::size_t i = 0; i < channel_bands.size(); ++i) {
+            ActivationJob activation;
+            activation.input = &inputs[i];
+            activation.output = &outputs[i];
+            activation.h = h;
+            activation.w = 1;
+            activation.c = channel_bands[i].ct;
+            activation.op = ActivationOp::Exp;
+            append_activation_task(program, activation);
+        }
+    } else {
+        ProgramAccess::state(program).job_flags = 1u;
+        append_lut_loader(program, BufferAccess::dma_address(exp_buf),
+                          exp2_lut::kStorage.values);
+        ActivationJob activation;
+        activation.input = &shifted_half;
+        activation.output = &exp_buf;
+        activation.h = h;
+        activation.w = 1;
+        activation.c = c;
+        activation.op = ActivationOp::Exp;
+        append_activation_task(program, activation);
+    }
+
     std::uint32_t sum_h = 0;
 
     if (fused_sum) {
@@ -787,7 +800,10 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
                 exp_buf, band.c0, band.ct, fused_plan.init_h,
                 fused_plan.init_w));
         }
-        ParallelScope parallel(program);
+        std::unique_ptr<ParallelScope> sum_scope;
+        if (!merged_scope) {
+            sum_scope = std::make_unique<ParallelScope>(program);
+        }
         for (const SumStage& stage : fused_plan.stages) {
             for (std::size_t i = 0; i < channel_bands.size(); ++i) {
                 const ChannelBand& band = channel_bands[i];
