@@ -128,6 +128,7 @@ public:
     // SoC capability queries for optional fused/graph optimizations.
     bool supports_scaled_silu() const;
     bool supports_conv2d_add() const;
+    bool supports_int8_conv2d() const;
     bool matmul_b_as_conv_weight_supported(uint32_t k, uint32_t n) const;
 
     // Allocate host-visible, non-cacheable device memory. The driver rounds
@@ -231,6 +232,26 @@ public:
     // Byte size of the destination buffer for Program::pack_matmul_b_transposed
     // with a contiguous [N][K] source.  Includes the SoC-specific padding.
     std::size_t matmul_b_storage_bytes(uint32_t n, uint32_t k) const;
+
+    // INT8 raw-convolution layout helpers. The int8 feature store uses C2=16
+    // bytes and pads the input channel count to a 32-channel weight group; the
+    // raw INT32 output uses C2=4 and pads output channels to 32. The host
+    // helpers expose the same padded physical storage Program::conv2d_int8
+    // expects, while unpack returns only the logical NCHW values.
+    std::size_t int8_feature_storage_bytes(uint32_t c, uint32_t h,
+                                           uint32_t w) const;
+    std::size_t int32_feature_storage_bytes(uint32_t c, uint32_t h,
+                                            uint32_t w) const;
+    std::size_t int8_conv_weight_storage_bytes(uint32_t n, uint32_t c,
+                                               uint32_t kernel) const;
+    std::vector<std::int8_t> pack_int8_feature_nchw(
+        const std::vector<std::int8_t>& src, uint32_t c, uint32_t h,
+        uint32_t w) const;
+    std::vector<std::int8_t> pack_conv_weight_int8(
+        const std::vector<std::int8_t>& src, uint32_t n, uint32_t c,
+        uint32_t kernel) const;
+    std::vector<std::int32_t> unpack_int32_feature_nchw(
+        const Buffer& src, uint32_t c, uint32_t h, uint32_t w) const;
 
 private:
     explicit Device(std::shared_ptr<detail::DeviceState> state);

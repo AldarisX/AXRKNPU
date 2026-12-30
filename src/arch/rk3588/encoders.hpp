@@ -13,6 +13,7 @@ void encode_activation(Program& program, const ActivationJob& job);
 void encode_pool2d(Program& program, const Pool2dJob& job);
 void encode_upsample(Program& program, const UpsampleJob& job);
 void encode_conv2d(Program& program, const Conv2dJob& job);
+void encode_conv2d_int8(Program& program, const Int8Conv2dJob& job);
 void encode_softmax(Program& program, const SoftmaxJob& job);
 void encode_matmul_b_pack(Program& program, const MatMulBPackJob& job);
 void encode_layout_transform(Program& program, const LayoutTransformJob& job);

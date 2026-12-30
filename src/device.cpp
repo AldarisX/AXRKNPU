@@ -592,6 +592,10 @@ bool Device::matmul_b_as_conv_weight_supported(uint32_t k, uint32_t n) const {
     return architecture_of_device(state_).matmul_b_as_conv_weight_supported(k, n);
 }
 
+bool Device::supports_int8_conv2d() const {
+    return architecture_of_device(state_).supports_int8_conv2d();
+}
+
 std::vector<std::uint16_t> Device::pack_feature_nchw_fp32(
     const std::vector<float>& src, uint32_t c, uint32_t h, uint32_t w,
     FeatureLayout layout) const {
@@ -643,6 +647,51 @@ std::vector<std::uint16_t> Device::pack_matmul_weight_fp16(
 std::size_t Device::matmul_b_storage_bytes(uint32_t n,
                                            uint32_t k) const {
     return architecture_of_device(state_).matmul_b_storage_bytes(n, k);
+}
+
+std::size_t Device::int8_feature_storage_bytes(uint32_t c, uint32_t h,
+                                               uint32_t w) const {
+    return architecture_of_device(state_).int8_feature_storage_bytes(c, h, w);
+}
+
+std::size_t Device::int32_feature_storage_bytes(uint32_t c, uint32_t h,
+                                                uint32_t w) const {
+    return architecture_of_device(state_).int32_feature_storage_bytes(c, h, w);
+}
+
+std::size_t Device::int8_conv_weight_storage_bytes(uint32_t n, uint32_t c,
+                                                   uint32_t kernel) const {
+    return architecture_of_device(state_).int8_conv_weight_storage_bytes(
+        n, c, kernel);
+}
+
+std::vector<std::int8_t> Device::pack_int8_feature_nchw(
+    const std::vector<std::int8_t>& src, uint32_t c, uint32_t h,
+    uint32_t w) const {
+    return architecture_of_device(state_).pack_int8_feature_nchw(src, c, h, w);
+}
+
+std::vector<std::int8_t> Device::pack_conv_weight_int8(
+    const std::vector<std::int8_t>& src, uint32_t n, uint32_t c,
+    uint32_t kernel) const {
+    return architecture_of_device(state_).pack_conv_weight_int8(src, n, c,
+                                                                kernel);
+}
+
+std::vector<std::int32_t> Device::unpack_int32_feature_nchw(
+    const Buffer& src, uint32_t c, uint32_t h, uint32_t w) const {
+    if (!src.valid()) {
+        throw Error(ErrorCode::InvalidState,
+                    "INT32 feature source buffer is not valid");
+    }
+    const std::size_t bytes = int32_feature_storage_bytes(c, h, w);
+    if (src.size_bytes() < bytes || bytes % sizeof(std::int32_t) != 0) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "INT32 feature source buffer is smaller than its logical tensor");
+    }
+    std::vector<std::int32_t> raw(bytes / sizeof(std::int32_t));
+    src.read(raw.data(), bytes);
+    return architecture_of_device(state_).unpack_int32_feature_nchw(raw, c, h, w);
 }
 
 namespace {

@@ -47,6 +47,23 @@ struct Conv2dAttrs {
     bool silu_scaled_keep = false;
 };
 
+// Raw INT8 dense convolution geometry. Input, weights and output are raw
+// Buffers in the active architecture's INT8 layouts (see Device's int8
+// storage/pack helpers). The current RK3588 implementation supports
+// kernel=3, stride 1 or 2, pad=1 and writes raw INT32 accumulators only.
+struct Int8Conv2dAttrs {
+    uint32_t h = 0;
+    uint32_t w = 0;
+    uint32_t cin = 0;
+    uint32_t cout = 0;
+    uint32_t kernel = 0;
+    uint32_t stride = 1;
+    uint32_t pad_top = 0;
+    uint32_t pad_bottom = 0;
+    uint32_t pad_left = 0;
+    uint32_t pad_right = 0;
+};
+
 struct MaxPool2dAttrs {
     uint32_t kernel_h = 0;
     uint32_t kernel_w = 0;
@@ -121,6 +138,10 @@ public:
     void conv2d_add(const Tensor& input, const std::vector<float>& weight_nchw,
                     const std::vector<float>& bias, const Tensor& residual,
                     const Tensor& output, const Conv2dAttrs& attrs);
+    // Raw INT8 dense convolution into an INT32 accumulator. No bias, SiLU or
+    // dequantization is applied here; callers requantize the raw result.
+    void conv2d_int8(const Buffer& input, const Buffer& native_weight,
+                     const Buffer& output, const Int8Conv2dAttrs& attrs);
     void max_pool2d(const Tensor& input, const Tensor& output,
                     const MaxPool2dAttrs& attrs);
     void upsample2x(const Tensor& input, const Tensor& output);

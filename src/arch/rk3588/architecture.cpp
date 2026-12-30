@@ -36,6 +36,11 @@ public:
         rk3588::encode_conv2d(program, job);
     }
 
+    void encode_conv2d_int8(Program& program,
+                            const Int8Conv2dJob& job) override {
+        rk3588::encode_conv2d_int8(program, job);
+    }
+
     void encode_matmul(Program& program, const MatMulJob& job) override {
         rk3588::encode_matmul(program, job);
     }
@@ -85,6 +90,7 @@ public:
 
     bool supports_scaled_silu() const override { return false; }
     bool supports_conv2d_add() const override { return false; }
+    bool supports_int8_conv2d() const override { return true; }
     bool matmul_b_as_conv_weight_supported(std::uint32_t k,
                                            std::uint32_t n) const override {
         // Conv weight layout requires full N0=16 and K0=32 atoms.
@@ -143,6 +149,34 @@ public:
     std::size_t matmul_b_storage_bytes(
         uint32_t n, uint32_t k) const override {
         return rk3588::matmul_b_storage_bytes(n, k);
+    }
+
+    std::size_t int8_feature_storage_bytes(
+        uint32_t c, uint32_t h, uint32_t w) const override {
+        return rk3588::int8_feature_storage_bytes(c, h, w);
+    }
+    std::size_t int32_feature_storage_bytes(
+        uint32_t c, uint32_t h, uint32_t w) const override {
+        return rk3588::int32_feature_storage_bytes(c, h, w);
+    }
+    std::size_t int8_conv_weight_storage_bytes(
+        uint32_t n, uint32_t c, uint32_t kernel) const override {
+        return rk3588::int8_conv_weight_storage_bytes(n, c, kernel);
+    }
+    std::vector<std::int8_t> pack_int8_feature_nchw(
+        const std::vector<std::int8_t>& src, uint32_t c, uint32_t h,
+        uint32_t w) const override {
+        return rk3588::pack_int8_feature_nchw(src, c, h, w);
+    }
+    std::vector<std::int8_t> pack_conv_weight_int8(
+        const std::vector<std::int8_t>& src, uint32_t n, uint32_t c,
+        uint32_t kernel) const override {
+        return rk3588::pack_conv_weight_int8(src, n, c, kernel);
+    }
+    std::vector<std::int32_t> unpack_int32_feature_nchw(
+        const std::vector<std::int32_t>& src, uint32_t c, uint32_t h,
+        uint32_t w) const override {
+        return rk3588::unpack_int32_feature_nchw(src, c, h, w);
     }
 
 private:

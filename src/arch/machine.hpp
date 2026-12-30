@@ -2,6 +2,7 @@
 #pragma once
 
 #include "rknpu/capability.hpp"
+#include "rknpu/error.hpp"
 #include "rknpu/types.hpp"
 
 #include <cstddef>
@@ -49,6 +50,27 @@ struct Conv2dJob {
     // ceil(3W/4) groups of four elements; weight is [N/8][tap][8][4] FP16
     // (C padded with zero).
     bool compact_c3 = false;
+};
+
+// Raw INT8 convolution: signed INT8 feature input [C2=16] times signed
+// INT8 weights into a raw INT32 accumulator feature [C2=4]. The caller owns
+// the packed buffers; Device exposes the host pack/unpack helpers and storage
+// sizes for the active architecture. No bias, activation or dequantization is
+// applied by this primitive.
+struct Int8Conv2dJob {
+    const Buffer* input = nullptr;
+    const Buffer* weight = nullptr;
+    const Buffer* output = nullptr;
+    uint32_t h = 0;
+    uint32_t w = 0;
+    uint32_t cin = 0;
+    uint32_t cout = 0;
+    uint32_t kernel = 0;
+    uint32_t stride = 1;
+    uint32_t pad_top = 0;
+    uint32_t pad_bottom = 0;
+    uint32_t pad_left = 0;
+    uint32_t pad_right = 0;
 };
 
 // SoC-specific input-channel tiling decision for a dense convolution.
@@ -278,6 +300,15 @@ public:
                                          const LayoutTransformJob& job) = 0;
     virtual void encode_feature_transpose(Program& program,
                                           const FeatureTransposeJob& job) = 0;
+    // Raw INT8 convolution primitive. Optional: implementations that do not
+    // support native int8 reject it instead of emulating it.
+    virtual void encode_conv2d_int8(Program& program,
+                                    const Int8Conv2dJob& job) {
+        (void)program;
+        (void)job;
+        throw Error(ErrorCode::Unsupported,
+                    "INT8 convolution is not supported for this SoC");
+    }
 
     // The plan only reads the geometry fields of the job (buffer pointers may
     // be null).  It lets the public host-weight conv API keep SoC-specific
@@ -287,6 +318,7 @@ public:
     // paths without hard-coding SoC names.
     virtual bool supports_scaled_silu() const { return false; }
     virtual bool supports_conv2d_add() const { return false; }
+    virtual bool supports_int8_conv2d() const { return false; }
     // True when the native MatMul B layout for [N][K] is also a valid 1x1
     // dense convolution weight layout (so the B buffer can be reused as conv
     // weights without repacking).
@@ -317,6 +349,48 @@ public:
         const std::vector<float>& src, uint32_t h, uint32_t w) const = 0;
     virtual std::vector<std::uint16_t> pack_conv_weight_c3_fp16(
         const std::vector<float>& src, uint32_t n, uint32_t kernel) const = 0;
+
+    // INT8 feature/weight host layout helpers. Implementations without native
+    // int8 support reject these queries.
+    virtual std::size_t int8_feature_storage_bytes(
+        std::uint32_t c, std::uint32_t h, std::uint32_t w) const {
+        (void)c; (void)h; (void)w;
+        throw Error(ErrorCode::Unsupported,
+                    "INT8 feature storage is not supported for this SoC");
+    }
+    virtual std::size_t int32_feature_storage_bytes(
+        std::uint32_t c, std::uint32_t h, std::uint32_t w) const {
+        (void)c; (void)h; (void)w;
+        throw Error(ErrorCode::Unsupported,
+                    "INT32 feature storage is not supported for this SoC");
+    }
+    virtual std::size_t int8_conv_weight_storage_bytes(
+        std::uint32_t n, std::uint32_t c, std::uint32_t kernel) const {
+        (void)n; (void)c; (void)kernel;
+        throw Error(ErrorCode::Unsupported,
+                    "INT8 convolution weight storage is not supported for this SoC");
+    }
+    virtual std::vector<std::int8_t> pack_int8_feature_nchw(
+        const std::vector<std::int8_t>& src, std::uint32_t c,
+        std::uint32_t h, std::uint32_t w) const {
+        (void)src; (void)c; (void)h; (void)w;
+        throw Error(ErrorCode::Unsupported,
+                    "INT8 feature packing is not supported for this SoC");
+    }
+    virtual std::vector<std::int8_t> pack_conv_weight_int8(
+        const std::vector<std::int8_t>& src, std::uint32_t n,
+        std::uint32_t c, std::uint32_t kernel) const {
+        (void)src; (void)n; (void)c; (void)kernel;
+        throw Error(ErrorCode::Unsupported,
+                    "INT8 convolution weight packing is not supported for this SoC");
+    }
+    virtual std::vector<std::int32_t> unpack_int32_feature_nchw(
+        const std::vector<std::int32_t>& src, std::uint32_t c,
+        std::uint32_t h, std::uint32_t w) const {
+        (void)src; (void)c; (void)h; (void)w;
+        throw Error(ErrorCode::Unsupported,
+                    "INT32 feature unpacking is not supported for this SoC");
+    }
 
     // Physical storage bytes of one FP16 feature sample [C][H][W] in the
     // requested plane layout. Used by Device::create_feature_tensor.

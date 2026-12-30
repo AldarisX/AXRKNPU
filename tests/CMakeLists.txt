@@ -74,6 +74,16 @@ set_tests_properties(rk3588_conv PROPERTIES
     TIMEOUT 300
 )
 
+add_executable(test_rk3588_int8_conv test_rk3588_int8_conv.cpp)
+target_link_libraries(test_rk3588_int8_conv PRIVATE rknpu)
+target_include_directories(test_rk3588_int8_conv PRIVATE ../src)
+add_test(NAME rk3588_int8_conv COMMAND test_rk3588_int8_conv)
+set_tests_properties(rk3588_int8_conv PROPERTIES
+    SKIP_RETURN_CODE 77
+    LABELS "hardware"
+    TIMEOUT 300
+)
+
 add_executable(test_rk3588_copy test_rk3588_copy.cpp)
 target_link_libraries(test_rk3588_copy PRIVATE rknpu)
 target_include_directories(test_rk3588_copy PRIVATE ../src)

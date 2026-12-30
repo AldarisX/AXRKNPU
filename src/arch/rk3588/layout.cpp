@@ -10,6 +10,10 @@
 
 namespace rknpu::arch::rk3588 {
 
+constexpr std::uint32_t kInt8FeatureAtom = 16u;
+constexpr std::uint32_t kInt8WeightGroup = 32u;
+constexpr std::uint32_t kInt32FeatureAtom = 4u;
+
 namespace {
 
 std::uint64_t checked_mul(std::uint64_t a, std::uint64_t b,
@@ -382,6 +386,182 @@ std::size_t matmul_b_storage_bytes(std::uint32_t n, std::uint32_t k) {
     const std::uint64_t bytes =
         checked_mul(elements, sizeof(std::uint16_t), "RK3588 MatMul B pack");
     return static_cast<std::size_t>(bytes);
+}
+
+
+std::size_t int8_feature_storage_bytes(std::uint32_t c, std::uint32_t h,
+                                       std::uint32_t w) {
+    if (c == 0 || h == 0 || w == 0) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "RK3588 INT8 feature dimensions must be non-zero");
+    }
+    const std::uint64_t elements =
+        checked_mul(checked_mul(static_cast<std::uint64_t>(align_up(c, 32u)),
+                                h, "RK3588 INT8 feature"),
+                    w, "RK3588 INT8 feature");
+    if (elements > std::numeric_limits<std::uint32_t>::max()) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 INT8 feature exceeds the 32-bit BO limit");
+    }
+    return static_cast<std::size_t>(elements);
+}
+
+std::size_t int32_feature_storage_bytes(std::uint32_t c, std::uint32_t h,
+                                        std::uint32_t w) {
+    if (c == 0 || h == 0 || w == 0) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "RK3588 INT32 feature dimensions must be non-zero");
+    }
+    const std::uint64_t elements =
+        checked_mul(checked_mul(static_cast<std::uint64_t>(align_up(c, 32u)),
+                                h, "RK3588 INT32 feature"),
+                    w, "RK3588 INT32 feature");
+    const std::uint64_t bytes =
+        checked_mul(elements, sizeof(std::int32_t), "RK3588 INT32 feature");
+    if (bytes > std::numeric_limits<std::uint32_t>::max()) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 INT32 feature exceeds the 32-bit BO limit");
+    }
+    return static_cast<std::size_t>(bytes);
+}
+
+std::size_t int8_conv_weight_storage_bytes(std::uint32_t n,
+                                           std::uint32_t c,
+                                           std::uint32_t kernel) {
+    if (n == 0 || c == 0 || kernel == 0) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "RK3588 INT8 conv weight dimensions must be non-zero");
+    }
+    const std::uint64_t taps = checked_mul(
+        static_cast<std::uint64_t>(kernel), kernel, "RK3588 INT8 conv kernel");
+    const std::uint64_t elements =
+        checked_mul(checked_mul(static_cast<std::uint64_t>(align_up(n, 32u)),
+                                align_up(c, 32u), "RK3588 INT8 conv weight"),
+                    taps, "RK3588 INT8 conv weight");
+    if (elements > std::numeric_limits<std::uint32_t>::max()) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 INT8 conv weight exceeds the 32-bit BO limit");
+    }
+    return static_cast<std::size_t>(elements);
+}
+
+std::vector<std::int8_t> pack_int8_feature_nchw(
+    const std::vector<std::int8_t>& src, std::uint32_t c, std::uint32_t h,
+    std::uint32_t w) {
+    if (c == 0 || h == 0 || w == 0) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "RK3588 INT8 feature dimensions must be non-zero");
+    }
+    const std::uint64_t source_elements =
+        checked_mul(checked_mul(c, h, "RK3588 INT8 feature"), w,
+                    "RK3588 INT8 feature");
+    if (src.size() != source_elements) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "RK3588 INT8 feature source size does not match C*H*W");
+    }
+    const std::uint64_t storage = int8_feature_storage_bytes(c, h, w);
+    std::vector<std::int8_t> dst(static_cast<std::size_t>(storage), 0);
+    const std::uint64_t plane_pixels =
+        checked_mul(h, w, "RK3588 INT8 feature plane");
+    for (std::uint32_t ch = 0; ch < c; ++ch) {
+        for (std::uint32_t y = 0; y < h; ++y) {
+            for (std::uint32_t x = 0; x < w; ++x) {
+                const std::size_t source =
+                    (static_cast<std::size_t>(ch) * h + y) * w + x;
+                const std::size_t target =
+                    (static_cast<std::size_t>(ch / kInt8FeatureAtom) *
+                         plane_pixels +
+                     static_cast<std::uint64_t>(y) * w + x) *
+                        kInt8FeatureAtom +
+                    (ch % kInt8FeatureAtom);
+                dst[target] = src[source];
+            }
+        }
+    }
+    return dst;
+}
+
+std::vector<std::int8_t> pack_conv_weight_int8(
+    const std::vector<std::int8_t>& src, std::uint32_t n, std::uint32_t c,
+    std::uint32_t kernel) {
+    if (n == 0 || c == 0 || kernel == 0) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "RK3588 INT8 conv weight dimensions must be non-zero");
+    }
+    const std::uint64_t expected =
+        checked_mul(checked_mul(checked_mul(n, c, "RK3588 INT8 conv weight"),
+                                kernel, "RK3588 INT8 conv weight"),
+                    kernel, "RK3588 INT8 conv weight");
+    if (src.size() != expected) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "RK3588 INT8 conv weight source size does not match N*C*K*K");
+    }
+    const std::uint64_t storage = int8_conv_weight_storage_bytes(n, c, kernel);
+    std::vector<std::int8_t> dst(static_cast<std::size_t>(storage), 0);
+    const std::uint32_t c_pad = align_up(c, kInt8WeightGroup);
+    const std::uint32_t ic_groups = c_pad / kInt8WeightGroup;
+    for (std::uint32_t oc = 0; oc < n; ++oc) {
+        for (std::uint32_t ic = 0; ic < c; ++ic) {
+            for (std::uint32_t ky = 0; ky < kernel; ++ky) {
+                for (std::uint32_t kx = 0; kx < kernel; ++kx) {
+                    const std::size_t source =
+                        ((static_cast<std::size_t>(oc) * c + ic) * kernel + ky) *
+                            kernel +
+                        kx;
+                    const std::size_t target =
+                        ((((static_cast<std::size_t>(oc / kInt8WeightGroup) *
+                                ic_groups +
+                            ic / kInt8WeightGroup) *
+                               kernel + ky) *
+                              kernel + kx) *
+                             kInt8WeightGroup * kInt8WeightGroup) +
+                        (oc % kInt8WeightGroup) * kInt8WeightGroup +
+                        (ic % kInt8WeightGroup);
+                    dst[target] = src[source];
+                }
+            }
+        }
+    }
+    return dst;
+}
+
+std::vector<std::int32_t> unpack_int32_feature_nchw(
+    const std::vector<std::int32_t>& src, std::uint32_t c, std::uint32_t h,
+    std::uint32_t w) {
+    if (c == 0 || h == 0 || w == 0) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "RK3588 INT32 feature dimensions must be non-zero");
+    }
+    const std::uint64_t packed_elements =
+        checked_mul(checked_mul(static_cast<std::uint64_t>(align_up(c, 32u)),
+                                h, "RK3588 INT32 feature"),
+                    w, "RK3588 INT32 feature");
+    if (src.size() != packed_elements) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "RK3588 INT32 feature source size does not match padded C*H*W");
+    }
+    const std::uint64_t logical =
+        checked_mul(checked_mul(c, h, "RK3588 INT32 feature"), w,
+                    "RK3588 INT32 feature");
+    std::vector<std::int32_t> dst(static_cast<std::size_t>(logical), 0);
+    const std::uint64_t plane_pixels =
+        checked_mul(h, w, "RK3588 INT32 feature plane");
+    for (std::uint32_t ch = 0; ch < c; ++ch) {
+        for (std::uint32_t y = 0; y < h; ++y) {
+            for (std::uint32_t x = 0; x < w; ++x) {
+                const std::size_t target =
+                    (static_cast<std::size_t>(ch) * h + y) * w + x;
+                const std::size_t source =
+                    (static_cast<std::size_t>(ch / kInt32FeatureAtom) *
+                         plane_pixels +
+                     static_cast<std::uint64_t>(y) * w + x) *
+                        kInt32FeatureAtom +
+                    (ch % kInt32FeatureAtom);
+                dst[target] = src[source];
+            }
+        }
+    }
+    return dst;
 }
 
 }  // namespace rknpu::arch::rk3588

@@ -202,6 +202,7 @@ ctest --test-dir build --output-on-failure
   一致；transpose `C=64,T=400` 与 `C=400,T=400` 均 0 mismatch。
 - MatMul 新增 `400×32×400` 与 `400×400×64`（native A，非 32 倍数 N/K）
   0 mismatch。
+- `rk3588_int8_conv`：通过，raw INT8→INT32 dense 3×3 stride 1/2 pad 1；覆盖 C/N 为 8/16/48/64/80/256/320/384/512/576、低通道尾部、多 band、320×320 s2 以及会触发权重 bank 张力的 320/384→576@40×40 s2，raw INT32 与 CPU int64 参考 0 mismatch。编码器为每个 task 保证 ≥4 行输入，并为 int8 权重流额外预留一个 CBUF bank；非 RK3588 或缺少设备时跳过。
 - 其余 RK356x 硬件测试按 SoC 条件跳过（不把跳过计为通过）。
 
 注意：实机测试需当前用户可访问 NPU 的 DRM 节点（属于 `render` 组）。

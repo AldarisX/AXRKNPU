@@ -20,6 +20,24 @@ std::size_t feature_storage_bytes(std::uint32_t c, std::uint32_t h,
                                   std::uint32_t w, FeatureLayout layout);
 std::size_t compact_c3_storage_bytes(std::uint32_t h, std::uint32_t w);
 std::size_t matmul_b_storage_bytes(std::uint32_t n, std::uint32_t k);
+// Raw INT8 convolution layouts. The signed-int8 input feature uses C2=16
+// with its input channel count padded to a 32-channel weight group; the raw
+// INT32 output uses C2=4 with output channels padded to 32.
+std::size_t int8_feature_storage_bytes(std::uint32_t c, std::uint32_t h,
+                                       std::uint32_t w);
+std::size_t int32_feature_storage_bytes(std::uint32_t c, std::uint32_t h,
+                                        std::uint32_t w);
+std::size_t int8_conv_weight_storage_bytes(std::uint32_t n, std::uint32_t c,
+                                           std::uint32_t kernel);
+std::vector<std::int8_t> pack_int8_feature_nchw(
+    const std::vector<std::int8_t>& src, std::uint32_t c, std::uint32_t h,
+    std::uint32_t w);
+std::vector<std::int8_t> pack_conv_weight_int8(
+    const std::vector<std::int8_t>& src, std::uint32_t n, std::uint32_t c,
+    std::uint32_t kernel);
+std::vector<std::int32_t> unpack_int32_feature_nchw(
+    const std::vector<std::int32_t>& src, std::uint32_t c, std::uint32_t h,
+    std::uint32_t w);
 std::vector<std::uint16_t> pack_feature_nchw_fp32(
     const std::vector<float>& src, std::uint32_t c, std::uint32_t h,
     std::uint32_t w, FeatureLayout layout);

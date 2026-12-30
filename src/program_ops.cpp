@@ -315,6 +315,35 @@ void Program::conv2d(const Tensor& input, const Buffer& native_weight,
     encode_conv_public(*this, input, native_weight, nullptr, output, attrs);
 }
 
+void Program::conv2d_int8(const Buffer& input, const Buffer& native_weight,
+                          const Buffer& output,
+                          const Int8Conv2dAttrs& attrs) {
+    if (!input.valid() || !native_weight.valid() || !output.valid()) {
+        throw Error(ErrorCode::InvalidState,
+                    "INT8 convolution buffers are not valid");
+    }
+    auto& architecture = architecture_of(*this);
+    if (!architecture.supports_int8_conv2d()) {
+        throw Error(ErrorCode::Unsupported,
+                    "INT8 convolution is not supported for this SoC");
+    }
+    arch::Int8Conv2dJob job;
+    job.input = &input;
+    job.weight = &native_weight;
+    job.output = &output;
+    job.h = attrs.h;
+    job.w = attrs.w;
+    job.cin = attrs.cin;
+    job.cout = attrs.cout;
+    job.kernel = attrs.kernel;
+    job.stride = attrs.stride;
+    job.pad_top = attrs.pad_top;
+    job.pad_bottom = attrs.pad_bottom;
+    job.pad_left = attrs.pad_left;
+    job.pad_right = attrs.pad_right;
+    architecture.encode_conv2d_int8(*this, job);
+}
+
 void Program::conv2d_compact_c3(const Buffer& input, uint32_t h, uint32_t w,
                                 const Buffer& weight, const Tensor& output,
                                 const Conv2dAttrs& attrs) {

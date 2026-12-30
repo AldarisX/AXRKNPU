@@ -28,6 +28,7 @@ add_library(rknpu STATIC
     src/arch/rk3588/copy.cpp
     src/arch/rk3588/activation.cpp
     src/arch/rk3588/conv.cpp
+    src/arch/rk3588/conv_int8.cpp
     src/arch/rk3588/pool.cpp
     src/arch/rk3588/upsample.cpp
     src/device.cpp
