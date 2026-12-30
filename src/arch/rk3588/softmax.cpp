@@ -481,43 +481,139 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
                     kCenter] = 1.0f;
         }
     }
-    const std::vector<std::uint16_t> packed_weights =
-        pack_depthwise_weight_fp16(weights, c, kKernel);
-    Buffer weight_buf =
-        alloc_raw(static_cast<std::uint64_t>(packed_weights.size()) * 2u);
-    weight_buf.write(packed_weights.data(), packed_weights.size() * 2u);
-
-    Buffer sum_current = exp_buf;
-    std::uint32_t sum_h = h;
-    const std::uint32_t storage_c = align32(c);
-    for (const ReductionStage& stage : sum_stages) {
-        Buffer next = alloc_raw(
-            static_cast<std::uint64_t>(storage_c) * stage.h_out * 2u);
-        Conv2dJob conv;
-        conv.input = &sum_current;
-        conv.weight = &weight_buf;
-        conv.output = &next;
-        conv.h = stage.h_in;
-        conv.w = 1;
-        conv.cin = c;
-        conv.cout = c;
-        conv.kernel = kKernel;
-        conv.stride = kKernel;
-        conv.pad_top = 0;
-        conv.pad_bottom = stage.pad_bottom;
-        conv.pad_left = kCenter;
-        conv.pad_right = kCenter;
-        conv.depthwise = true;
-        conv.activation = Activation::None;
-        conv.input_layout = FeatureLayout::Aligned;
-        conv.compact_c3 = false;
-        encode_conv2d(program, conv);
-        sum_current = next;
-        sum_h = stage.h_out;
+    // A depthwise band can chain its row-sum stages on one core just like the
+    // per-band max chain.  Each band's stage stays a single depthwise task
+    // when the full band height fits one spatial band.  The compact per-channel
+    // sum vector is then filled by one row gather per band.
+    bool sum_bands_feasible =
+        parallel_bands && effective_cores == 3u && channel_bands.size() == 3u &&
+        ProgramAccess::state(program).active_parallel_group == 0u;
+    if (sum_bands_feasible) {
+        for (const ChannelBand& band : channel_bands) {
+            if (band.ct <= 32u) continue;
+            const std::uint64_t band_weight_bytes =
+                static_cast<std::uint64_t>(band.ct) * kKernel * kKernel * 2u;
+            const std::uint32_t weight_banks = std::min<std::uint32_t>(
+                3u, std::max<std::uint32_t>(
+                        1u, static_cast<std::uint32_t>(
+                                (band_weight_bytes + 32767u) / 32768u)));
+            const std::uint64_t row_bytes =
+                static_cast<std::uint64_t>(band.ct) * 2u;
+            const std::uint64_t cap_rows =
+                static_cast<std::uint64_t>(12u - weight_banks) * 32768u /
+                row_bytes;
+            if (static_cast<std::uint64_t>(h) > cap_rows) {
+                sum_bands_feasible = false;
+                break;
+            }
+        }
     }
+    const bool fused_sum =
+        sum_bands_feasible && ProgramAccess::can_begin_parallel(program);
     Buffer sum_vec = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
-    append_feature_row_to_normal(program, BufferAccess::dma_address(sum_current),
-                                 sum_h, c, 0, BufferAccess::dma_address(sum_vec));
+    ProgramAccess::retain(program, sum_vec);
+    std::uint32_t sum_h = h;
+
+    if (fused_sum) {
+        std::vector<Buffer> band_weights;
+        band_weights.reserve(channel_bands.size());
+        for (const ChannelBand& band : channel_bands) {
+            std::vector<float> band_w(
+                static_cast<std::size_t>(band.ct) * kKernel * kKernel, 0.0f);
+            for (std::uint32_t ch = 0; ch < band.ct; ++ch) {
+                for (std::uint32_t ky = 0; ky < kKernel; ++ky) {
+                    band_w[(static_cast<std::size_t>(ch) * kKernel + ky) *
+                               kKernel +
+                           kCenter] = 1.0f;
+                }
+            }
+            const std::vector<std::uint16_t> packed =
+                pack_depthwise_weight_fp16(band_w, band.ct, kKernel);
+            Buffer wb =
+                alloc_raw(static_cast<std::uint64_t>(packed.size()) * 2u);
+            wb.write(packed.data(), packed.size() * 2u);
+            band_weights.push_back(wb);
+        }
+        std::vector<Buffer> band_current;
+        band_current.reserve(channel_bands.size());
+        for (const ChannelBand& band : channel_bands) {
+            band_current.push_back(feature_view(exp_buf, band.c0, band.ct, h));
+        }
+        ParallelScope parallel(program);
+        for (const ReductionStage& stage : sum_stages) {
+            for (std::size_t i = 0; i < channel_bands.size(); ++i) {
+                const ChannelBand& band = channel_bands[i];
+                Buffer next = alloc_raw(
+                    static_cast<std::uint64_t>(align32(band.ct)) *
+                    stage.h_out * 2u);
+                Conv2dJob conv;
+                conv.input = &band_current[i];
+                conv.weight = &band_weights[i];
+                conv.output = &next;
+                conv.h = stage.h_in;
+                conv.w = 1;
+                conv.cin = band.ct;
+                conv.cout = band.ct;
+                conv.kernel = kKernel;
+                conv.stride = kKernel;
+                conv.pad_top = 0;
+                conv.pad_bottom = stage.pad_bottom;
+                conv.pad_left = kCenter;
+                conv.pad_right = kCenter;
+                conv.depthwise = true;
+                conv.activation = Activation::None;
+                conv.input_layout = FeatureLayout::Aligned;
+                conv.compact_c3 = false;
+                encode_conv2d(program, conv);
+                band_current[i] = next;
+            }
+        }
+        sum_h = sum_stages.back().h_out;
+        for (std::size_t i = 0; i < channel_bands.size(); ++i) {
+            const ChannelBand& band = channel_bands[i];
+            append_feature_row_to_normal(
+                program, BufferAccess::dma_address(band_current[i]), sum_h,
+                band.ct, 0,
+                BufferAccess::dma_address(sum_vec) +
+                    static_cast<std::uint64_t>(band.c0) * 2u);
+        }
+    } else {
+        const std::vector<std::uint16_t> packed_weights =
+            pack_depthwise_weight_fp16(weights, c, kKernel);
+        Buffer weight_buf =
+            alloc_raw(static_cast<std::uint64_t>(packed_weights.size()) * 2u);
+        weight_buf.write(packed_weights.data(), packed_weights.size() * 2u);
+        Buffer sum_current = exp_buf;
+        const std::uint32_t storage_c = align32(c);
+        for (const ReductionStage& stage : sum_stages) {
+            Buffer next = alloc_raw(
+                static_cast<std::uint64_t>(storage_c) * stage.h_out * 2u);
+            Conv2dJob conv;
+            conv.input = &sum_current;
+            conv.weight = &weight_buf;
+            conv.output = &next;
+            conv.h = stage.h_in;
+            conv.w = 1;
+            conv.cin = c;
+            conv.cout = c;
+            conv.kernel = kKernel;
+            conv.stride = kKernel;
+            conv.pad_top = 0;
+            conv.pad_bottom = stage.pad_bottom;
+            conv.pad_left = kCenter;
+            conv.pad_right = kCenter;
+            conv.depthwise = true;
+            conv.activation = Activation::None;
+            conv.input_layout = FeatureLayout::Aligned;
+            conv.compact_c3 = false;
+            encode_conv2d(program, conv);
+            sum_current = next;
+            sum_h = stage.h_out;
+        }
+        append_feature_row_to_normal(
+            program, BufferAccess::dma_address(sum_current), sum_h, c, 0,
+            BufferAccess::dma_address(sum_vec));
+    }
 
     // ---- divide -----------------------------------------------------------
     if (parallel_bands) {
