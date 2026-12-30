@@ -16,7 +16,8 @@
 //                all-ones 5x5 kernels and reaches a 2x2 output whose pixel 0
 //                holds the sum (H=400 as 20x20 takes two stages), otherwise
 //                the center-column 1D chain is used;
-//   * divide:    compact row sum -> per-channel broadcast Div.
+//   * divide:    compact row sum -> per-channel broadcast Div (the fused
+//                per-band path appends it to the row-sum parallel group).
 // The reduced tensors end in a 1x1 (max) or 2x2 (sum) Feature whose pixel 0
 // holds the result; a DPU row gather packs pixel 0 into the compact [C] EW
 // vector.
@@ -795,6 +796,25 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
                 BufferAccess::dma_address(sum_vec) +
                     static_cast<std::uint64_t>(band.c0) * 2u);
         }
+        // Each band's Div depends only on its own row gather. Appending the
+        // Div tasks to the same parallel group lets every core run the full
+        // band chain (sum stages, gather, Div) without a group barrier
+        // between the row sum and the divide.
+        for (const ChannelBand& band : channel_bands) {
+            Buffer input = feature_view(exp_buf, band.c0, band.ct, h);
+            Buffer sum = vector_view(sum_vec, band.c0, band.ct);
+            Buffer output = feature_view(*job.output, band.c0, band.ct, h);
+            ElementwiseJob div;
+            div.input_a = &input;
+            div.input_b = &sum;
+            div.output = &output;
+            div.h = h;
+            div.w = 1;
+            div.c = band.ct;
+            div.op = ElementwiseOp::Div;
+            div.broadcast_b = true;
+            encode_elementwise(program, div);
+        }
     } else {
         const std::vector<std::uint16_t> packed_weights =
             pack_depthwise_weight_fp16(weights, c, kKernel);
@@ -834,34 +854,36 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
     }
 
     // ---- divide -----------------------------------------------------------
-    if (parallel_bands) {
-        ParallelScope parallel(program);
-        for (const ChannelBand& band : channel_bands) {
-            Buffer input = feature_view(exp_buf, band.c0, band.ct, h);
-            Buffer sum = vector_view(sum_vec, band.c0, band.ct);
-            Buffer output = feature_view(*job.output, band.c0, band.ct, h);
+    if (!fused_sum) {
+        if (parallel_bands) {
+            ParallelScope parallel(program);
+            for (const ChannelBand& band : channel_bands) {
+                Buffer input = feature_view(exp_buf, band.c0, band.ct, h);
+                Buffer sum = vector_view(sum_vec, band.c0, band.ct);
+                Buffer output = feature_view(*job.output, band.c0, band.ct, h);
+                ElementwiseJob div;
+                div.input_a = &input;
+                div.input_b = &sum;
+                div.output = &output;
+                div.h = h;
+                div.w = 1;
+                div.c = band.ct;
+                div.op = ElementwiseOp::Div;
+                div.broadcast_b = true;
+                encode_elementwise(program, div);
+            }
+        } else {
             ElementwiseJob div;
-            div.input_a = &input;
-            div.input_b = &sum;
-            div.output = &output;
+            div.input_a = &exp_buf;
+            div.input_b = &sum_vec;
+            div.output = job.output;
             div.h = h;
             div.w = 1;
-            div.c = band.ct;
+            div.c = c;
             div.op = ElementwiseOp::Div;
             div.broadcast_b = true;
             encode_elementwise(program, div);
         }
-    } else {
-        ElementwiseJob div;
-        div.input_a = &exp_buf;
-        div.input_b = &sum_vec;
-        div.output = job.output;
-        div.h = h;
-        div.w = 1;
-        div.c = c;
-        div.op = ElementwiseOp::Div;
-        div.broadcast_b = true;
-        encode_elementwise(program, div);
     }
 }
 
