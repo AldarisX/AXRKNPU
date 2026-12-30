@@ -132,7 +132,9 @@ bool run_ppu_boundary_case(Device& device) {
     attrs.silu = true;
 
     // One Program: PPU MaxPool immediately followed by a multi-band Conv.
-    // The parallel-group guard must keep this Conv in the serial slice.
+    // The parallel-group guard keeps the Conv serial unless the encoder can
+    // insert a cheap non-PPU bridge task; either way the output must match
+    // the same operators in separate Programs.
     Program chained(device);
     chained.max_pool2d(in, pooled, pool);
     chained.conv2d(pooled, wb, bb, out_fused, attrs);

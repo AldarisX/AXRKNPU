@@ -834,12 +834,12 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     };
 
     const std::size_t task_count = plan.bands.size() * tiles.size();
-    const bool can_parallel =
-        task_count >= 2 && ProgramAccess::can_begin_parallel(program);
+    const bool can_begin_direct = ProgramAccess::can_begin_parallel(program);
+    const bool can_parallel_direct = task_count >= 2 && can_begin_direct;
     std::uint32_t lut_cores = 0;
     std::uint64_t lut_scratch = 0;
     std::uint32_t parallel_cores = 1u;
-    if (can_parallel) {
+    if (task_count >= 2) {
         const auto device_state = ProgramAccess::state(program).device;
         if (!device_state || !device_state->architecture) {
             throw Error(ErrorCode::InvalidState,
@@ -850,14 +850,6 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
         const std::uint32_t limit = ProgramAccess::state(program).core_limit;
         if (limit != 0u) {
             parallel_cores = std::min(parallel_cores, std::max(1u, limit));
-        }
-        if (silu) {
-            lut_cores = std::max<std::uint32_t>(
-                1u, device_state->architecture->profile().cores);
-            // One distinct slot per core; the loader only touches a tiny dummy
-            // pixel area, so 256 bytes leaves generous alignment padding.
-            lut_scratch = ProgramAccess::lut_scratch_address(
-                program, lut_cores, 256u);
         }
     }
     // When the convolution tasks divide evenly over the participating cores,
@@ -871,8 +863,35 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     // the row width is a multiple of four.
     const bool band_alignment_ok =
         plan.bands.size() == 1u || wout % 4u == 0u;
-    fuse_convert = silu && can_parallel && task_count % parallel_cores == 0u &&
-                   band_alignment_ok && job.cout % 8u == 0u;
+    const bool fuse_shape_ok =
+        silu && task_count >= 2u && task_count % parallel_cores == 0u &&
+        band_alignment_ok && job.cout % 8u == 0u;
+    // A parallel group immediately after a PPU task would end the preceding
+    // serial slice in the PPU, forcing the driver's ~100 ms cleanup reset.
+    // When a large, fuseable convolution is blocked only by such a boundary,
+    // a tiny serial DPU copy first makes that slice end in a non-PPU task; the
+    // convolution and its fused conversions can then run on all cores.
+    const bool bridge_ppu =
+        fuse_shape_ok && !can_parallel_direct && parallel_cores >= 2u &&
+        conv_macs >= 100u * 1000u * 1000u;
+    if (bridge_ppu) {
+        append_feature_copy(program, intermediate, 0u, intermediate, 16u,
+                            1u, 1u, 8u);
+    }
+    bool can_parallel = can_parallel_direct;
+    if (bridge_ppu) {
+        can_parallel = ProgramAccess::can_begin_parallel(program);
+    }
+    if (can_parallel && silu) {
+        const auto device_state = ProgramAccess::state(program).device;
+        lut_cores = std::max<std::uint32_t>(
+            1u, device_state->architecture->profile().cores);
+        // One distinct slot per core; the loader only touches a tiny dummy
+        // pixel area, so 256 bytes leaves generous alignment padding.
+        lut_scratch = ProgramAccess::lut_scratch_address(
+            program, lut_cores, 256u);
+    }
+    fuse_convert = fuse_shape_ok && can_parallel;
 
     if (can_parallel) {
         ParallelScope parallel_scope(program);
