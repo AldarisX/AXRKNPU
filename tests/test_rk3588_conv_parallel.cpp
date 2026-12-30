@@ -161,6 +161,61 @@ bool run_ppu_boundary_case(Device& device) {
     return max_diff == 0.f;
 }
 
+bool run_ppu_boundary_b2_bridge_case(Device& device) {
+    constexpr int C = 512, N = 256, H = 20, W = 20;
+    std::vector<float> x((size_t)C * H * W);
+    for (size_t i = 0; i < x.size(); ++i)
+        x[i] = (float)((int)(i * 37u + 11u) % 101 - 50) / 64.f;
+    std::vector<float> w((size_t)N * C);
+    for (size_t i = 0; i < w.size(); ++i)
+        w[i] = (float)((int)(i * 53u + 7u) % 37 - 18) / 128.f;
+    std::vector<float> b(N);
+    for (int i = 0; i < N; ++i) b[(size_t)i] = 0.03125f * (float)(i % 7 - 3);
+    const auto packed_w = device.pack_conv_weight_fp16(w, N, C, 1);
+    Buffer wb = device.allocate(packed_w.size() * 2u);
+    wb.write(packed_w.data(), packed_w.size() * 2u);
+    Buffer bb = device.allocate(b.size() * 4u);
+    bb.write(b.data(), b.size() * 4u);
+    Tensor in = device.create_feature_tensor(Shape({C, H, W}));
+    Tensor pooled = device.create_feature_tensor(Shape({C, H, W}));
+    Tensor out_chained = device.create_feature_tensor(Shape({N, H, W}));
+    Tensor out_separate = device.create_feature_tensor(Shape({N, H, W}));
+    device.write_feature(in, x);
+
+    MaxPool2dAttrs pool;
+    pool.kernel_h = pool.kernel_w = 3;
+    pool.stride_h = pool.stride_w = 1;
+    pool.pad_top = pool.pad_bottom = pool.pad_left = pool.pad_right = 1;
+    Conv2dAttrs attrs;
+    attrs.kernel = 1;
+    attrs.stride = 1;
+    attrs.silu = true;
+
+    Program chained(device);
+    chained.max_pool2d(in, pooled, pool);
+    chained.conv2d(pooled, wb, bb, out_chained, attrs);
+    chained.submit();
+
+    Program p_pool(device);
+    p_pool.max_pool2d(in, pooled, pool);
+    p_pool.submit();
+    Program p_conv(device);
+    p_conv.conv2d(pooled, wb, bb, out_separate, attrs);
+    p_conv.submit();
+
+    const std::vector<float> a = read_output(device, out_chained);
+    const std::vector<float> c = read_output(device, out_separate);
+    if (a.size() != c.size()) {
+        std::fprintf(stderr, "conv-parallel: PPU B2 bridge size mismatch\n");
+        return false;
+    }
+    float max_diff = 0.f;
+    for (size_t i = 0; i < a.size(); ++i)
+        max_diff = std::max(max_diff, std::fabs(a[i] - c[i]));
+    std::printf("RK3588 PPU->conv B2 bridge: max diff %g\n", max_diff);
+    return max_diff == 0.f;
+}
+
 bool run_guard_unit_test(Device& device) {
     Program program(device);
     if (!rknpu::detail::ProgramAccess::can_begin_parallel(program)) {
@@ -203,6 +258,7 @@ int main() {
         bool ok = run_guard_unit_test(device);
         ok = run_conv_case(device) && ok;
         ok = run_ppu_boundary_case(device) && ok;
+        ok = run_ppu_boundary_b2_bridge_case(device) && ok;
         std::printf("RK3588 conv parallel tests: %s\n", ok ? "ok" : "FAILED");
         return ok ? 0 : 1;
     } catch (const Error& error) {

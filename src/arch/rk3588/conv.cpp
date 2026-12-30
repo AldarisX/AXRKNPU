@@ -863,9 +863,19 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     // the row width is a multiple of four.
     const bool band_alignment_ok =
         plan.bands.size() == 1u || wout % 4u == 0u;
+    // Round-robin assignment puts conversion i on the same core as
+    // convolution i only when the number of tasks between the convolution
+    // block and the conversion block is a multiple of the core count.  A few
+    // tiny scratch copy tasks fill the gap when it is not.
+    const std::uint32_t pad_tasks =
+        parallel_cores == 0u
+            ? 0u
+            : (parallel_cores - task_count % parallel_cores) %
+                  parallel_cores;
     const bool fuse_shape_ok =
-        silu && task_count >= 2u && task_count % parallel_cores == 0u &&
-        band_alignment_ok && job.cout % 8u == 0u;
+        silu && task_count >= 2u && band_alignment_ok &&
+        job.cout % 8u == 0u && parallel_cores >= 1u &&
+        pad_tasks < parallel_cores;
     // A parallel group immediately after a PPU task would end the preceding
     // serial slice in the PPU, forcing the driver's ~100 ms cleanup reset.
     // When a large, fuseable convolution is blocked only by such a boundary,
@@ -873,7 +883,7 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     // convolution and its fused conversions can then run on all cores.
     const bool bridge_ppu =
         fuse_shape_ok && !can_parallel_direct && parallel_cores >= 2u &&
-        conv_macs >= 100u * 1000u * 1000u;
+        conv_macs >= 40u * 1000u * 1000u;
     if (bridge_ppu) {
         append_feature_copy(program, intermediate, 0u, intermediate, 16u,
                             1u, 1u, 8u);
@@ -887,9 +897,13 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
         lut_cores = std::max<std::uint32_t>(
             1u, device_state->architecture->profile().cores);
         // One distinct slot per core; the loader only touches a tiny dummy
-        // pixel area, so 256 bytes leaves generous alignment padding.
+        // pixel area, so 256 bytes leaves generous alignment padding.  When
+        // conversion tasks need alignment fillers, reserve extra slots so
+        // their copies never overlap a core's loader scratch.
+        const std::uint32_t extra_slots =
+            (fuse_shape_ok && pad_tasks > 0u) ? pad_tasks : 0u;
         lut_scratch = ProgramAccess::lut_scratch_address(
-            program, lut_cores, 256u);
+            program, lut_cores + extra_slots, 256u);
     }
     fuse_convert = fuse_shape_ok && can_parallel;
 
@@ -907,6 +921,17 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
             }
         }
         emit_band_tasks();
+        if (fuse_convert && pad_tasks > 0u) {
+            // Pads only touch a scratch slot beyond the LUT loader slots.
+            const Buffer& scratch = ProgramAccess::state(program).lut_scratch;
+            const std::uint64_t pad_base =
+                static_cast<std::uint64_t>(lut_cores) * 256u;
+            for (std::uint32_t pad = 0; pad < pad_tasks; ++pad) {
+                append_feature_copy(
+                    program, scratch, pad_base + pad * 16u, scratch,
+                    pad_base + pad * 16u, 1u, 1u, 8u);
+            }
+        }
         if (fuse_convert) {
             if (conv_regions.size() != task_count) {
                 throw Error(ErrorCode::InvalidState,

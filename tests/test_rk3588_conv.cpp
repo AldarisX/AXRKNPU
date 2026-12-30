@@ -224,6 +224,7 @@ int main(int argc, char** argv) {
         ok = run_case(device, "c3", 16, 16, 3, 16, 3, 1, 1, false, true, true) && ok;
         ok = run_case(device, "c80n80", 20, 20, 80, 80, 3, 1, 1, false, true, false) && ok;
         ok = run_case(device, "c512n64", 20, 20, 512, 64, 3, 1, 1, false, true, false) && ok;
+        ok = run_case(device, "c512n256_k1", 20, 20, 512, 256, 1, 1, 0, false, true, false) && ok;
         ok = run_case(device, "c256n256", 20, 20, 256, 256, 3, 1, 1, false, true, false) && ok;
         ok = run_case(device, "raw_dense_silu", 20, 20, 16, 32, 3, 1, 1, false, true, false, true) && ok;
         ok = run_case(device, "raw_dw_silu", 20, 20, 16, 16, 3, 1, 1, true, true, false, true) && ok;
@@ -237,6 +238,7 @@ int main(int argc, char** argv) {
         ok = run_case(device, "c80h80", 80, 80, 80, 80, 3, 1, 1, false, true, false) && ok;
         ok = run_case(device, "c64n64h80", 80, 80, 64, 64, 3, 1, 1, false, true, false) && ok;
         ok = run_case(device, "c64n64h40", 40, 40, 64, 64, 3, 1, 1, false, true, false) && ok;
+        ok = run_case(device, "c64n64h100w80", 100, 80, 64, 64, 3, 1, 1, false, true, false) && ok;
         ok = run_case(device, "c16n32h80", 80, 80, 16, 32, 3, 1, 1, false, true, false) && ok;
         ok = run_case(device, "c16n16h160", 160, 160, 16, 16, 1, 1, 0, false, true, false) && ok;
         ok = run_case(device, "c16n32h160", 160, 80, 16, 32, 1, 1, 0, false, true, false) && ok;
