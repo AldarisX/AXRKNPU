@@ -310,6 +310,8 @@ int main(int argc, char** argv) {
         ok = run_case(device, "c64n64h40", 40, 40, 64, 64, 3, 1, 1, false, true, false) && ok;
         ok = run_case(device, "c64n64h100w80", 100, 80, 64, 64, 3, 1, 1, false, true, false) && ok;
         ok = run_case(device, "c16n32h80", 80, 80, 16, 32, 3, 1, 1, false, true, false) && ok;
+        ok = run_case(device, "c32n32h80", 80, 80, 32, 32, 3, 1, 1, false, true, false) && ok;
+        ok = run_case(device, "c128n256_40", 40, 40, 128, 256, 1, 1, 0, false, true, false) && ok;
         if (g_filter == nullptr || std::strcmp(g_filter, "lut_reuse") == 0)
             ok = run_lut_reuse_case(device) && ok;
         ok = run_case(device, "c16n16h160", 160, 160, 16, 16, 1, 1, 0, false, true, false) && ok;
