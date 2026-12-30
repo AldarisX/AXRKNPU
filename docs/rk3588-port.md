@@ -110,17 +110,19 @@
 - RK3588 Softmax（实机验证）：`[C][H][1]`（H%4==0）使用 chained PPU
   MaxPool（kernel 8×1，stride 8×1，中间高度可为任意值，RK3588 PPU 通过
   显式 surface stride Address，无需 4 像素对齐）、广播 Add/Mul、Exp LUT、
-  Mul 平方、chained depthwise 3×3 行求和（4 像素对齐）以及广播 Div；
-  row0 通过 RDMA surface-notch 收集为紧凑 `[C]` 向量。`C=400,H=400,
-  scale=0.176777` 最大误差约 8e-5；H=4/8/12/20 也通过。`scale/2` 舍入为
+  Mul 平方、chained depthwise 5×5 行求和（stride 5、中心列全 1，4 像素对齐）以及广播 Div；
+  row0 通过 RDMA surface-notch 收集为紧凑 `[C]` 向量。5×5 归约把 H=400 的
+  行求和从 6 个 stage 降到 4 个 stage。`C=400,H=400,scale=0.176777` 最大误差
+  约 1.2e-4（scale=2 约 1.4e-3）；H=4/8/12/20 也通过。`scale/2` 舍入为
   1.0 时跳过全量 Mul（YOLO q_scaled 路径）。C>=96 且 H>=16 时，广播 Add/Mul、
   Exp 和平方/Div 等全量逐元素阶段把通道拆成最多 3 个 C2=8 对齐的带，逐阶段
   放入并行组；Exp 的 loader 仍排在所有激活任务之前。有效核数为 3 时，行 max
   的每个阶段按“阶段优先、通道带次之”排进同一个并行组，使每个核拿到同一
   通道带的完整 PPU max 链，链尾接该通道带的 row gather、负 max 和 shift
   Add；切片末尾是非 PPU 的 shift Add，因此不触发 PPU 复位，也不增加阶段
-  屏障。depthwise 行求和与最终 Div 的同核链方案实测因任务过多而回退，保持
-  行求和串行、Div 仍按通道带并行。独立 C400×H400 计时在本轮开始时约
+  屏障。原 3×3（6 stage）版本的 depthwise 行求和与最终 Div 同核链方案实测
+  因任务过多而回退；当前 5×5 行求和仍串行，Div 仍按通道带并行。独立
+  C400×H400 计时在本轮开始时约
   1.9 ms，融合行 max 后约 1.5 ms，输出误差不变。
 - RK3588 Feature↔normal / transpose / MatMul B 打包（实机验证）：
   feature_to_normal 按 token 用 RDMA surface notch 收集 C 个通道；

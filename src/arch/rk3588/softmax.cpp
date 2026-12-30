@@ -12,8 +12,8 @@
 //                q_scaled path), Exp LUT activation, same-shape Mul to
 //                square the half exponent (extends the LUT range from ~6.3
 //                to ~12.6);
-//   * row sum:   chained depthwise 3x3 conv (ones in the centre column,
-//                stride 3, left/right pad 1) with zero bottom padding;
+//   * row sum:   chained depthwise 5x5 conv (ones in the centre column,
+//                stride 5, left/right pad 2) with zero bottom padding;
 //   * divide:    compact row sum -> per-channel broadcast Div.
 // The reduced tensors keep all real data in row 0 of a 4-pixel-aligned
 // Feature; a DPU row gather packs row 0 into the compact [C] EW vector.
@@ -63,20 +63,23 @@ std::vector<ReductionStage> make_max_stages(std::uint32_t h) {
 }
 
 // Sum plan: the depthwise-conv path requires 4-pixel aligned feature planes,
-// so keep every intermediate height a multiple of four with a 3x3 stride-3
-// reduction.  Padding rows are zero (neutral for the sum) and the real data
-// eventually collapses into row 0 of a 4-row Feature.
+// so keep every intermediate height a multiple of four.  A 5-wide reduction
+// halves the number of serial stages compared with 3-wide (H=400 takes 4
+// stages instead of 6).  Padding rows are zero (neutral for the sum) and the
+// real data eventually collapses into row 0 of a 4-row Feature.
+constexpr std::uint32_t kSumKernel = 5u;
+
 std::vector<ReductionStage> make_stages(std::uint32_t h) {
     std::vector<ReductionStage> stages;
     std::uint32_t cur_h = h;
     std::uint32_t real_rows = h;
     while (real_rows > 1u) {
-        const std::uint32_t needed = (cur_h + 2u) / 3u;
+        const std::uint32_t needed = (cur_h + kSumKernel - 1u) / kSumKernel;
         const std::uint32_t out_h =
             std::max(4u, align4(needed));
-        const std::uint32_t pad_bottom = out_h * 3u - cur_h;
+        const std::uint32_t pad_bottom = out_h * kSumKernel - cur_h;
         stages.push_back(ReductionStage{cur_h, out_h, pad_bottom});
-        real_rows = (real_rows + 2u) / 3u;
+        real_rows = (real_rows + kSumKernel - 1u) / kSumKernel;
         cur_h = out_h;
     }
     return stages;
@@ -468,14 +471,18 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
     }
 
     // ---- row sum ----------------------------------------------------------
-    std::vector<float> weights(static_cast<std::size_t>(c) * 9u, 0.0f);
+    constexpr std::uint32_t kKernel = kSumKernel;
+    constexpr std::uint32_t kCenter = (kKernel - 1u) / 2u;
+    std::vector<float> weights(
+        static_cast<std::size_t>(c) * kKernel * kKernel, 0.0f);
     for (std::uint32_t ch = 0; ch < c; ++ch) {
-        for (std::uint32_t ky = 0; ky < 3u; ++ky) {
-            weights[(static_cast<std::size_t>(ch) * 3u + ky) * 3u + 1u] = 1.0f;
+        for (std::uint32_t ky = 0; ky < kKernel; ++ky) {
+            weights[(static_cast<std::size_t>(ch) * kKernel + ky) * kKernel +
+                    kCenter] = 1.0f;
         }
     }
     const std::vector<std::uint16_t> packed_weights =
-        pack_depthwise_weight_fp16(weights, c, 3);
+        pack_depthwise_weight_fp16(weights, c, kKernel);
     Buffer weight_buf =
         alloc_raw(static_cast<std::uint64_t>(packed_weights.size()) * 2u);
     weight_buf.write(packed_weights.data(), packed_weights.size() * 2u);
@@ -494,12 +501,12 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
         conv.w = 1;
         conv.cin = c;
         conv.cout = c;
-        conv.kernel = 3;
-        conv.stride = 3;
+        conv.kernel = kKernel;
+        conv.stride = kKernel;
         conv.pad_top = 0;
         conv.pad_bottom = stage.pad_bottom;
-        conv.pad_left = 1;
-        conv.pad_right = 1;
+        conv.pad_left = kCenter;
+        conv.pad_right = kCenter;
         conv.depthwise = true;
         conv.activation = Activation::None;
         conv.input_layout = FeatureLayout::Aligned;
