@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <string>
 #include <vector>
@@ -658,36 +660,53 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
         light_weight_two_band ||
         (plan.bands.size() == 2u &&
          conv_macs >= 100u * 1000u * 1000u);
+    // Plans with more than three bands can also leave the cores unbalanced
+    // (for example 5 bands on three cores gives core loads 2/2/1).  Re-plan
+    // weight-light layers to the next multiple of three band count, up to 18
+    // bands, when an exact balanced plan exists.
+    const bool balance_bands =
+        plan.bands.size() > 3u && plan.bands.size() <= 14u &&
+        plan.bands.size() % 3u != 0u && light_weight;
     if (!depthwise && !compact_c3 && !dense_channel_tiles &&
-        tiles.size() == 1u && refine_bands) {
-        BandPlan best;
-        bool have_three = false;
-        std::uint32_t lo = job.kernel;
-        std::uint32_t hi = plan.cap_rows;
-        while (lo <= hi) {
-            const std::uint32_t mid = lo + (hi - lo + 1u) / 2u;
-            BandPlan trial;
-            bool ok = false;
-            try {
-                trial = plan_bands(job, hout, weight_req, compact_c3,
-                                   depthwise, c_effective, mid);
-                ok = trial.bands.size() >= 3u;
-            } catch (const Error&) {
-                ok = false;
-            }
-            if (ok) {
-                if (trial.bands.size() == 3u) {
-                    best = std::move(trial);
-                    have_three = true;
+        tiles.size() == 1u && (refine_bands || balance_bands)) {
+        const std::uint32_t first_target = refine_bands
+            ? 3u
+            : static_cast<std::uint32_t>(
+                  ((plan.bands.size() + 3u) / 3u) * 3u);
+        const std::uint32_t last_target = refine_bands ? 3u : 18u;
+        bool replaced = false;
+        for (std::uint32_t target = first_target;
+             target <= last_target && !replaced; target += 3u) {
+            BandPlan best;
+            bool found = false;
+            std::uint32_t lo = job.kernel;
+            std::uint32_t hi = plan.cap_rows;
+            while (lo <= hi) {
+                const std::uint32_t mid = lo + (hi - lo + 1u) / 2u;
+                BandPlan trial;
+                bool ok = false;
+                try {
+                    trial = plan_bands(job, hout, weight_req, compact_c3,
+                                       depthwise, c_effective, mid);
+                    ok = trial.bands.size() >= target;
+                } catch (const Error&) {
+                    ok = false;
                 }
-                lo = mid + 1u;
-            } else {
-                if (mid == 0u) break;
-                hi = mid - 1u;
+                if (ok) {
+                    if (trial.bands.size() == target) {
+                        best = std::move(trial);
+                        found = true;
+                    }
+                    lo = mid + 1u;
+                } else {
+                    if (mid == 0u) break;
+                    hi = mid - 1u;
+                }
             }
-        }
-        if (have_three) {
-            plan = std::move(best);
+            if (found) {
+                plan = std::move(best);
+                replaced = true;
+            }
         }
     }
 
