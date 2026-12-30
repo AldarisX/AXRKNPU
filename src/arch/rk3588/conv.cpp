@@ -678,17 +678,19 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     // convolution bands complete.  For large outputs, split the conversion
     // into independent 16-channel bands so it can use the spare cores.
     std::vector<Tile> convert_tiles;
-    if (silu && job.cout >= 48u && job.cout % 16u == 0u &&
+    if (silu && job.cout >= 16u && job.cout % 8u == 0u &&
         static_cast<std::uint64_t>(job.cout) * hout * wout >=
             400u * 1024u) {
-        const std::uint32_t units = job.cout / 16u;
-        const std::uint32_t ntiles = 3u;
-        std::uint32_t c0 = 0;
-        for (std::uint32_t i = 0; i < ntiles; ++i) {
-            const std::uint32_t unit_count =
-                units / ntiles + (i < units % ntiles ? 1u : 0u);
-            convert_tiles.push_back(Tile{c0, unit_count * 16u});
-            c0 += unit_count * 16u;
+        const std::uint32_t units = job.cout / 8u;
+        const std::uint32_t ntiles = std::min<std::uint32_t>(3u, units);
+        if (ntiles >= 2u) {
+            std::uint32_t c0 = 0;
+            for (std::uint32_t i = 0; i < ntiles; ++i) {
+                const std::uint32_t unit_count =
+                    units / ntiles + (i < units % ntiles ? 1u : 0u);
+                convert_tiles.push_back(Tile{c0, unit_count * 8u});
+                c0 += unit_count * 8u;
+            }
         }
     }
 
