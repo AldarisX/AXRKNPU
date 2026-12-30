@@ -157,9 +157,10 @@
   路径）。C>=96 且 H>=16 时，广播 Add/Mul、Exp2 和 Div 等全量阶段把通道拆成
   最多 3 个 C2=8 对齐的带，逐阶段放入并行组；Exp2 的 loader 仍排在所有激活
   任务之前。有效核数为 3 时，行 max 的每个阶段按“阶段优先、通道带次之”排进
-  同一个并行组，每个核拿到同一通道带的完整 PPU max 链，链尾接负 max 和
-  shift Add；切片末尾是非 PPU 的 shift Add，因此不触发 PPU 复位，也不增加
-  阶段屏障。原 3×3（6 stage）版本的 depthwise 行求和与最终 Div 同核链方案
+  同一个并行组，每个核拿到同一通道带的完整 PPU max 链，链尾接负 max、
+  shift Add 以及（`scale/2` 舍入非 1 时）scale Mul；切片末尾是非 PPU 的
+  任务，因此不触发 PPU 复位，也不增加阶段屏障。原 3×3（6 stage）版本的
+  depthwise 行求和与最终 Div 同核链方案
   实测因任务过多而回退；当前 5×5 行求和同样按“阶段优先、通道带次之”的
   同一并行组方案执行（有效核数为 3 且每条带的 depthwise 阶段保持单任务时），
   每条带在自己的核上完成该归约计划的卷积和 row gather，并把该带的 Div 追加
@@ -325,8 +326,9 @@ ctest --test-dir build --output-on-failure
   `20x20x64` 覆盖 Upsample 通道组并行路径。
 - `rk3588_softmax`：通过，C=16/H=4、8、12、20，C=32/H=20/scale=0.5，
   C=400/H=400/scale=0.176777、scale=2 以及 C=400/H=400 的 2 核回退用例，
-  均 0 mismatch；C=400 三核用例覆盖行 max（20×20 两级二维 MaxPool）、行求和
-  （20×20 两级二维 depthwise 归约）同核通道带链、同组 Div 以及 Exp2 LUT 路径，最大误差
+  均 0 mismatch；C=400 三核用例覆盖行 max（20×20 两级二维 MaxPool）、scale Mul
+  并入 max 组、行求和（20×20 两级二维 depthwise 归约）同核通道带链、同组 Div
+  以及 Exp2 LUT 路径，最大误差
   约 1.4e-5（scale=2 约 9.8e-5）；2 核回退约 1.1e-4；其余约 1e-3。
 - `rk3588_layout_transforms`：通过，F2N/N2F 在 C=32/64/400、T=400 上
   0 mismatch；B 打包 `N=400,K=32` 与 `N=64,K=400`（含声明目标已清零的
