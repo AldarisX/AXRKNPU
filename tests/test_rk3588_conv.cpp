@@ -192,6 +192,76 @@ bool run_case(Device& device, const char* name, unsigned h, unsigned w,
     return mismatches == 0;
 }
 
+bool run_lut_reuse_case(Device& device) {
+    constexpr unsigned C = 16, N = 16, H = 8, W = 8, K = 3;
+    const std::size_t in_elems = static_cast<std::size_t>(C) * H * W;
+    const std::size_t w_elems =
+        static_cast<std::size_t>(N) * C * K * K;
+    std::vector<float> in(in_elems), wt(w_elems), bias(N);
+    for (std::size_t i = 0; i < in_elems; ++i) in[i] = sample_in(i);
+    for (std::size_t i = 0; i < w_elems; ++i) wt[i] = sample_w(i);
+    for (unsigned i = 0; i < N; ++i)
+        bias[i] = quant(0.03125f * static_cast<float>(i % 5u) - 0.0625f);
+    const auto packed = device.pack_conv_weight_fp16(wt, N, C, K);
+    Buffer wb = device.allocate(packed.size() * 2u);
+    wb.write(packed.data(), packed.size() * 2u);
+    Buffer bb = device.allocate(N * sizeof(float));
+    bb.write(bias.data(), N * sizeof(float));
+    Tensor input = device.create_feature_tensor(
+        Shape({static_cast<int>(C), static_cast<int>(H),
+               static_cast<int>(W)}));
+    device.write_feature(input, in);
+    Tensor mid = device.create_feature_tensor(
+        Shape({static_cast<int>(N), static_cast<int>(H),
+               static_cast<int>(W)}));
+    Tensor out_chain = device.create_feature_tensor(
+        Shape({static_cast<int>(N), static_cast<int>(H),
+               static_cast<int>(W)}));
+    Tensor mid_ref = device.create_feature_tensor(
+        Shape({static_cast<int>(N), static_cast<int>(H),
+               static_cast<int>(W)}));
+    Tensor out_ref = device.create_feature_tensor(
+        Shape({static_cast<int>(N), static_cast<int>(H),
+               static_cast<int>(W)}));
+    Conv2dAttrs attrs;
+    attrs.kernel = K;
+    attrs.stride = 1;
+    attrs.pad_top = attrs.pad_bottom = attrs.pad_left = attrs.pad_right = 1;
+    attrs.silu = true;
+
+    // Two serial SiLU convolutions in one Program: the second can reuse the
+    // LUT table loaded by the first instead of emitting another loader.
+    Program chain(device);
+    chain.conv2d(input, wb, bb, mid, attrs);
+    chain.conv2d(mid, wb, bb, out_chain, attrs);
+    chain.submit();
+
+    Program p1(device);
+    p1.conv2d(input, wb, bb, mid_ref, attrs);
+    p1.submit();
+    Program p2(device);
+    p2.conv2d(mid_ref, wb, bb, out_ref, attrs);
+    p2.submit();
+
+    const std::vector<float> got = device.read_feature(out_chain);
+    const std::vector<float> ref = device.read_feature(out_ref);
+    float max_diff = 0.0f;
+    int mismatches = 0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        const float diff = std::fabs(got[i] - ref[i]);
+        if (diff > max_diff) max_diff = diff;
+        if (diff > 1e-4f) {
+            if (mismatches < 4)
+                std::printf("lut reuse mismatch %zu: got %g ref %g\n",
+                            i, got[i], ref[i]);
+            ++mismatches;
+        }
+    }
+    std::printf("RK3588 conv lut reuse chain (two SiLU convs): %d/%zu mismatches, max diff %g\n",
+                mismatches, got.size(), max_diff);
+    return mismatches == 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -240,6 +310,8 @@ int main(int argc, char** argv) {
         ok = run_case(device, "c64n64h40", 40, 40, 64, 64, 3, 1, 1, false, true, false) && ok;
         ok = run_case(device, "c64n64h100w80", 100, 80, 64, 64, 3, 1, 1, false, true, false) && ok;
         ok = run_case(device, "c16n32h80", 80, 80, 16, 32, 3, 1, 1, false, true, false) && ok;
+        if (g_filter == nullptr || std::strcmp(g_filter, "lut_reuse") == 0)
+            ok = run_lut_reuse_case(device) && ok;
         ok = run_case(device, "c16n16h160", 160, 160, 16, 16, 1, 1, 0, false, true, false) && ok;
         ok = run_case(device, "c16n32h160", 160, 80, 16, 32, 1, 1, 0, false, true, false) && ok;
         ok = run_case(device, "c16n16h80", 160, 80, 16, 16, 1, 1, 0, false, true, false) && ok;

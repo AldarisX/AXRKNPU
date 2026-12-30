@@ -956,7 +956,9 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
             }
         }
     } else {
-        if (silu) {
+        if (silu &&
+            ProgramAccess::state(program).core0_lut !=
+                static_cast<const void*>(kSiluLut)) {
             append_lut_loader(program, intermediate_addr, kSiluLut);
         }
         emit_band_tasks();

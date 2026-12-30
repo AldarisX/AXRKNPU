@@ -187,7 +187,13 @@ void append_lut_loader(Program& program, std::uint64_t scratch_address,
                                            tables[table][i]));
         }
     }
+    const bool serial_loader =
+        ProgramAccess::state(program).active_parallel_group == 0u;
     ProgramAccess::append(program, base_task(std::move(body), 0x18u));
+    if (serial_loader) {
+        ProgramAccess::state(program).core0_lut =
+            static_cast<const void*>(tables);
+    }
 }
 
 void append_fp32_to_fp16_convert(Program& program,

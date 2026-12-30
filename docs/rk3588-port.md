@@ -91,7 +91,9 @@
   `W%8==0`）。C=80、C=128 等 `DATA_SIZE1` 高位按 `(C-1)&0x3f` 编码。
   多 band/tile 任务会进入并行组；融合 SiLU 时为每个参与核各复制一条 LUT
   loader（共 3 条，使用独立 scratch 槽），loader 排在同一并行组最前面，
-  保证各核先加载 LUT 再执行 band。FP32→FP16 转换通常在组外执行；当输出
+  保证各核先加载 LUT 再执行 band。并行组每次都会重新加载 LUT，不跨并行组/
+  切片复用（其它 NPU 进程可能覆盖表；并发压力测试中跨切片复用会得到错误
+  输出）。FP32→FP16 转换通常在组外执行；当输出
   元素数达到 204800 且输出通道为 8 的倍数时，转换按 8 通道带拆成最多 3 个
   并行任务（N=16/32 等高分辨率层也可拆成 2–3 个任务），较小输出保持单
   任务串行。若卷积任务数为参与核数的整数倍（单空间 band 的通道 tile、
@@ -195,7 +197,9 @@ M tile、concat/split 的通道段可按 1/2/3 核并行。
 - 融合 SiLU 的任务顺序：LUT loader（1097 words）→ 各 band 的 conv 任务 →
   一个 FP32→FP16 convert（69 words）。DPU/RDMA 的唤醒字 `4004`/`5004`
   必须紧邻在任务体前部（顺序错误会挂起），`job_flags=1`（PC-only）对含
-  LUT 的 Program 是必须的。
+  LUT 的 Program 是必须的。同一串行切片内连续的 SiLU 卷积只在首层发
+  loader，后续层复用 core0 已加载的 `kSiluLut`；一旦追加任何并行任务就清除
+  该状态，因此不会跨并行组/切片复用。
 - 权重以流式方式读取：weight bank 需求按
   `min(3, ceil(weight_bytes/32768))` 预留，其余 bank 留给特征 band；
   band 规划与 CBUF 划分在同一算子的所有 task 间保持一致。
@@ -293,7 +297,9 @@ ctest --test-dir build --output-on-failure
   tile）与新增的 `dw96_tile_band1`（100×20×96 depthwise、3 个通道 tile）
   覆盖了转换任务并入卷积并行组的路径；`c128n256_s2` 及其
   `c128n256_s2_2core` 变体（2 个空间 band × 3 个通道 tile，3 核与 2 核）
-  覆盖了行 band/组合区域转换融合。`rk3588_conv_parallel` 另验证
+  覆盖了行 band/组合区域转换融合。新增 `lut_reuse`（同一串行切片内两个
+  连续 SiLU 卷积）验证 LUT 复用后输出与拆成两个 Program 完全一致（max diff
+  0）；`rk3588_conv_parallel` 另验证
   64×64×64→64 k3s1p1 SiLU 卷积在
   1 核与 3 核下逐元素差为 0，以及 MaxPool(PPU)→多 band 卷积的串行/并行
   边界无差异。`tests/test_architecture` 同时验证两端的通道分块计划与尺寸查询。

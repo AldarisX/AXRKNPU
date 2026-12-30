@@ -118,6 +118,7 @@ void Program::clear() {
     if (state_) {
         state_->tasks.clear();
         state_->retained.clear();
+        state_->core0_lut = nullptr;
         state_->generation++;
     }
 }

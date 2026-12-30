@@ -38,6 +38,10 @@ struct ProgramState {
     // Job-level submit flags; LUT/fused-graph programs use PC-only (0x1),
     // standalone operator programs use PC+ping-pong (0x5).
     std::uint32_t job_flags = 0x5;
+    // Last LUT table loaded on core 0 by the current serial slice. Cleared
+    // whenever a parallel task is appended because a later slice may run on
+    // different cores or after another context has changed the LUT.
+    const void* core0_lut = nullptr;
 
     // Cached submission buffers. The command stream is immutable once built,
     // so repeated submits of the same Program can reuse it without another
@@ -83,6 +87,9 @@ struct ProgramAccess {
         ProgramState& program_state = state(program);
         if (task.parallel_group == 0) {
             task.parallel_group = program_state.active_parallel_group;
+        }
+        if (task.parallel_group != 0) {
+            program_state.core0_lut = nullptr;
         }
         program_state.tasks.push_back(std::move(task));
         program_state.generation++;
