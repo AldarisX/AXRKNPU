@@ -70,7 +70,8 @@ struct BandPlan {
 
 BandPlan plan_bands(const Conv2dJob& job, std::uint32_t hout,
                     std::uint32_t weight_req, bool compact_c3,
-                    bool depthwise, std::uint32_t effective_c) {
+                    bool depthwise, std::uint32_t effective_c,
+                    std::uint32_t cap_rows_limit = 0u) {
     // Dense tasks stream weights per 16-channel output atom; the CBUF must
     // hold at least that atom's full C*K*K weight block.  Depthwise atoms
     // are 32 channels and fit in one bank for supported kernels.
@@ -91,6 +92,9 @@ BandPlan plan_bands(const Conv2dJob& job, std::uint32_t hout,
         plan.cap_rows = static_cast<std::uint32_t>(
             (static_cast<std::uint64_t>(data_max) * kCbufBankBytes) /
             row_bytes);
+    }
+    if (cap_rows_limit != 0u && plan.cap_rows > cap_rows_limit) {
+        plan.cap_rows = cap_rows_limit;
     }
     if (plan.cap_rows == 0) {
         throw Error(ErrorCode::Unsupported,
@@ -602,7 +606,7 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
         throw Error(ErrorCode::Unsupported,
                     "RK3588 convolution weight atom exceeds the CBUF budget");
     }
-    const BandPlan plan = plan_bands(
+    BandPlan plan = plan_bands(
         job, hout, weight_req, compact_c3, depthwise, c_effective);
 
     // Dense output channels are stored in 16-channel weight groups.  When
@@ -623,6 +627,51 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
             c0 += unit_count * 16u;
         }
         dense_channel_tiles = true;
+    }
+
+    // A CBUF plan only creates multiple bands when the feature does not fit
+    // one band.  Large dense convolutions that still have fewer than three
+    // bands would leave NPU cores idle; refine their output-row bands into
+    // three balanced bands so all cores participate.  Output-channel tiling
+    // already fills the cores and is left unchanged.
+    const std::uint64_t conv_macs =
+        static_cast<std::uint64_t>(job.cin) * job.cout * taps * hout * wout;
+    const bool refine_bands =
+        (plan.bands.size() == 1u &&
+         conv_macs >= 50u * 1000u * 1000u) ||
+        (plan.bands.size() == 2u &&
+         conv_macs >= 100u * 1000u * 1000u);
+    if (!depthwise && !compact_c3 && !dense_channel_tiles &&
+        tiles.size() == 1u && refine_bands) {
+        BandPlan best;
+        bool have_three = false;
+        std::uint32_t lo = job.kernel;
+        std::uint32_t hi = plan.cap_rows;
+        while (lo <= hi) {
+            const std::uint32_t mid = lo + (hi - lo + 1u) / 2u;
+            BandPlan trial;
+            bool ok = false;
+            try {
+                trial = plan_bands(job, hout, weight_req, compact_c3,
+                                   depthwise, c_effective, mid);
+                ok = trial.bands.size() >= 3u;
+            } catch (const Error&) {
+                ok = false;
+            }
+            if (ok) {
+                if (trial.bands.size() == 3u) {
+                    best = std::move(trial);
+                    have_three = true;
+                }
+                lo = mid + 1u;
+            } else {
+                if (mid == 0u) break;
+                hi = mid - 1u;
+            }
+        }
+        if (have_three) {
+            plan = std::move(best);
+        }
     }
 
     // Fused-SiLU output is produced as FP32 and converted to FP16 after all

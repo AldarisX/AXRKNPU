@@ -92,7 +92,11 @@
   并行任务，较小输出保持单任务串行。稠密卷积在 `kernel>1`、`N>=128` 且
   空间 band 数不超过 2 时，会把输出通道按 16 通道权重组分到最多 3 个均衡
   tile（权重、bias、FP32/FP16 输出指针按 `c0` 偏移），并按 band 轮转
-  tile 顺序以改善 3 核轮询均衡；其他层保持单个输出通道 tile。
+  tile 顺序以改善 3 核轮询均衡；其他层保持单个输出通道 tile。对未做输出
+  通道切分的 dense 非 compact 卷积，若原始规划只有 1 个 band 且 MACs
+  ≥50M，或只有 2 个 band 且 MACs≥100M，会缩小 `cap_rows` 重新规划出 3 个
+  均衡空间 band，让原本只使用 1–2 个核的大卷积用满三核；搜索不到恰好
+  3 个 band 时保持原规划不变。
 - RK3588 MaxPool（PPU）与最近邻 2× Upsample（DPU unpooling）（实机验证）：
   MaxPool 支持带 padding 的 k3/k5 等形状，W=20 的 5×5 s1 p2 会拆成两个
   strip 并带 notch；Upsample 支持 `[C][H][W]` 的多通道形状。Upsample 按
@@ -240,7 +244,8 @@ ctest --test-dir build --output-on-failure
   host-weight 单块/分块用例 `raw_dense_silu`、`raw_dw_silu`、`raw_tiled_silu`
   （C=256,N=16,H=32,W=72,k3s2，触发 {128,128} 分块）和 `raw_tiled`，均 0
   mismatch。`c80h80`/`dw80h80`（512000 元素）以及 `c64n64h80`（409600
-  元素）覆盖了并行 FP32→FP16 转换路径。`rk3588_conv_parallel` 另验证
+  元素）覆盖了并行 FP32→FP16 转换路径；`c64n64h40`（59M MAC、单 band）
+  覆盖了均衡三 band 空间并行路径。`rk3588_conv_parallel` 另验证
   64×64×64→64 k3s1p1 SiLU 卷积在
   1 核与 3 核下逐元素差为 0，以及 MaxPool(PPU)→多 band 卷积的串行/并行
   边界无差异。`tests/test_architecture` 同时验证两端的通道分块计划与尺寸查询。
