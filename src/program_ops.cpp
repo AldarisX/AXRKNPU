@@ -510,7 +510,8 @@ void Program::binary(BinaryOp op, const Tensor& a, const Tensor& b,
 }
 
 void Program::pack_matmul_b_transposed(const Tensor& transposed,
-                                        const Buffer& native_b) {
+                                        const Buffer& native_b,
+                                        bool destination_zero_filled) {
     if (!transposed.valid()) {
         throw Error(ErrorCode::InvalidState, "MatMul B pack tensor is not valid");
     }
@@ -536,6 +537,7 @@ void Program::pack_matmul_b_transposed(const Tensor& transposed,
     job.native_b = &native_b;
     job.n = static_cast<uint32_t>(dims[0]);
     job.k = static_cast<uint32_t>(dims[1]);
+    job.destination_zero_filled = destination_zero_filled;
     architecture_of(*this).encode_matmul_b_pack(*this, job);
 }
 

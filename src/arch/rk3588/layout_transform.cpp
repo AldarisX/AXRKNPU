@@ -410,6 +410,25 @@ void encode_matmul_b_pack(Program& program, const MatMulBPackJob& job) {
     }
 
     auto emit_data_tasks = [&]() {
+        // With K == 32 there is exactly one 32-element K group, so the
+        // native [N/32][1][16][32] layout is the plain [N][32] row-major
+        // layout for all valid rows.  Copy the valid rows with one or two
+        // large contiguous transfers instead of one task per 16 rows.
+        if (kgroups == 1u && k == 32u) {
+            constexpr std::uint32_t kRowsPerCopy = 8192u / 32u;
+            for (std::uint32_t row = 0; row < n; row += kRowsPerCopy) {
+                const std::uint32_t rows =
+                    std::min(kRowsPerCopy, n - row);
+                const std::uint64_t byte_offset =
+                    static_cast<std::uint64_t>(row) * 32u * 2u;
+                append_contiguous_copy(
+                    program,
+                    static_cast<std::uint32_t>(sbase + byte_offset),
+                    static_cast<std::uint32_t>(dbase + byte_offset),
+                    rows * 32u);
+            }
+            return;
+        }
         for (std::uint32_t ng = 0; ng < ngroups; ++ng) {
             for (std::uint32_t kg = 0; kg < kgroups; ++kg) {
                 const std::uint64_t dst_block =
@@ -452,8 +471,16 @@ void encode_matmul_b_pack(Program& program, const MatMulBPackJob& job) {
         }
     };
 
+    const std::uint64_t pack_elements =
+        static_cast<std::uint64_t>(n) * k;
+    // A zero-filled destination needs no zero-fill prefix, so there is no
+    // extra serial-to-parallel barrier; packs from 20000 elements up (the
+    // attention 64x400 B operand and the 400x64 feature transpose pack) can
+    // use the parallel copy group.  Smaller 400x32 packs stay serial (and
+    // use the contiguous shortcut above).
     const bool large_pack =
-        static_cast<std::uint64_t>(n) * k >= 65536u;
+        pack_elements >= 65536u ||
+        (job.destination_zero_filled && pack_elements >= 20000u);
     if (large_pack && ProgramAccess::can_begin_parallel(program)) {
         ParallelScope parallel(program);
         emit_data_tasks();

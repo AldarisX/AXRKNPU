@@ -39,8 +39,8 @@
   组与组/串行任务之间用同步 ioctl 屏障隔离依赖。当前 MatMul 的 M tile、
   concat 的输入段、split 的输出段、卷积 band/tile、attention 的
   FeatureToNormal/NormalToFeature、Softmax 的逐元素通道带、Softmax 行 max
-  的同核通道链、大尺寸逐元素算子、Upsample 的通道组以及大 MatMul B 打包
-  的数据拷贝均标记为并行组。
+  的同核通道链、大尺寸逐元素算子、Upsample 的通道组以及目标已清零且
+  元素数≥20000 的 MatMul B 打包数据拷贝均标记为并行组。
   并行调度带 PPU 边界保护：若上一条任务设置了 `reset_after_submit`（PPU），
   下一次 `begin_parallel` 不会开启并行组，而是留在串行切片中，避免切片以
   PPU 结尾导致约 100 ms 的驱动复位；后续算子仍可正常并行。对紧随 PPU 的
@@ -155,11 +155,20 @@
   feature_to_normal 按 token 用 RDMA surface notch 收集 C 个通道；
   normal_to_feature 按 8 通道组用 RDMA line notch 跳过正常行剩余通道；
   transpose_feature 走 F2N→B 打包→native-A identity MatMul 快路径；
-  B 打包按 16×32 块用 line notch 批量搬运（K 尾块逐行写有效前缀并清零块）。
-  `feature_transpose` 新分配的 native B 缓冲区由设备层清零，因此该内部
-  打包路径可跳过补零任务；当 `N*K>=65536` 时，数据拷贝任务进入并行组，
-  小打包保持串行。MatMul 现支持 native-A `K%16`（权重补零）与 `N%8`
-  （输出尾部利用 feature 32 通道 padding）；normal A 仍需 K%32。
+  B 打包按 16×32 块用 line notch 批量搬运（K 尾块逐行写有效前缀并清零块）；
+  当只有一个 32 元素 K 组（K=32）时 native 布局与普通 `[N][32]` 行主序一致，
+  有效行改用最多两条连续 DPU 拷贝搬运。`Program::pack_matmul_b_transposed`
+  新增可选参数 `destination_zero_filled`：调用方保证目标缓冲区补零区域已为
+  零（例如设备新分配缓冲）时跳过补零任务；`feature_transpose` 的内部打包
+  使用该路径。目标已清零时不再有补零前缀，元素数≥20000 的打包（如
+  attention 的 64×400 与 400×64）数据拷贝进入并行组，更小的 400×32 打包
+  保持串行；未声明已清零的打包仍按 `N*K>=65536` 进入并行组。MatMul 现
+  支持 native-A `K%16`（权重补零）与 `N%8`（输出尾部利用 feature 32 通道
+  padding）；normal A 仍需 K%32。
+  yolo.cpp 的 attention 在 `kd=32` 时把 `qT` 的 `feature_to_normal` 直接写入
+  按 B 尺寸分配（并已清零）的缓冲，省去 qB 打包及其串行切片；v 方向先把
+  K 补齐到 32 的倍数（多出的通道为零，来自 transpose 的零 N 尾），再打包
+  成纯 16×32 完整块，避免逐行 16 元素 K 尾拷贝。
   `400×32×400` 与 `400×400×64` 实机 0 mismatch。
 - 通道原子写越界修复：卷积任务会写入对齐后的完整通道原子（dense 16、
   depthwise 32；例如 depthwise C=80 的 16 通道尾 tile 实际写 32 通道）。
@@ -294,9 +303,11 @@ ctest --test-dir build --output-on-failure
   最大误差约 8e-5（scale=2 约 1.7e-3），其余约 1e-3。C=400 用例同时覆盖
   行 max 的三核同核链并行路径。
 - `rk3588_layout_transforms`：通过，F2N/N2F 在 C=32/64/400、T=400 上
-  0 mismatch；B 打包 `N=400,K=32` 与 `N=64,K=400` 与 host 打包逐 word
-  一致；transpose `C=64,T=400` 与 `C=400,T=400` 均 0 mismatch。后者覆盖
-  `t=t=400` 大 B 打包的零填充跳过与数据拷贝并行路径。
+  0 mismatch；B 打包 `N=400,K=32` 与 `N=64,K=400`（含声明目标已清零的
+  变体）与 host 打包逐 word 一致；transpose `C=64,T=400` 与 `C=400,T=400`
+  均 0 mismatch。后者覆盖 `t=t=400` 大 B 打包的零填充跳过与数据拷贝并行
+  路径，`N=400,K=32` 覆盖 K=32 连续拷贝捷径，`N=64,K=400` 覆盖已清零小包
+  的数据并行路径。
 - MatMul 新增 `400×32×400` 与 `400×400×64`（native A，非 32 倍数 N/K）
   0 mismatch。
 - `rk3588_int8_conv`：通过，raw INT8→INT32 dense 3×3 stride 1/2 pad 1；覆盖 C/N 为 8/16/48/64/80/256/320/384/512/576、低通道尾部、多 band、320×320 s2 以及会触发权重 bank 张力的 320/384→576@40×40 s2，raw INT32 与 CPU int64 参考 0 mismatch。编码器为每个 task 保证 ≥4 行输入，并为 int8 权重流额外预留一个 CBUF bank；非 RK3588 或缺少设备时跳过。
@@ -310,8 +321,9 @@ ctest --test-dir build --output-on-failure
 2. ~~将三核拆分和 `subcore_task[]` 路由接入提交层~~ 已完成（并行组 +
    同步屏障；MatMul M tile 为第一个并行组，1/2/3 核实机通过）。
 3. 继续优化 RK3588 attention：当前 yolo.cpp 的 C2PSA attention 已在 NPU
-   上完成（QK^T、Softmax、PV、layout、B 打包），但每个 head 耗时仍可优化；
-   可进一步减少 F2N 的逐 token 任务数并优化 transpose 的 B 打包任务数。
+   上完成（QK^T、Softmax、PV、layout、B 打包），qB 打包与 v 的 K 尾拷贝已
+   消除，但每个 head 耗时仍可优化；可进一步减少 F2N 的逐 token 任务数并
+   优化 transpose 的 B 打包任务数。
    仍可补齐广播 Sub、normal-A 非 32 倍数 K、Softmax 非 4 倍数 H。通道分块、
    权重打包和尺寸查询已经收进库的 host-weight `Program::conv2d` 与 `Device`
    接口，yolo.cpp 中不再保留 SoC 分支。

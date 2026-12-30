@@ -14,6 +14,7 @@
 namespace {
 
 using rknpu::DType;
+using rknpu::Buffer;
 using rknpu::Device;
 using rknpu::Error;
 using rknpu::ErrorCode;
@@ -89,7 +90,8 @@ bool run_f2n(Device& device, const char* name, unsigned c, unsigned t,
     return mismatches == 0;
 }
 
-bool run_bpack(Device& device, const char* name, unsigned n, unsigned k) {
+bool run_bpack(Device& device, const char* name, unsigned n, unsigned k,
+               bool destination_zero_filled = false) {
     std::vector<float> src(static_cast<std::size_t>(n) * k);
     for (std::size_t i = 0; i < src.size(); ++i) {
         src[i] = q(static_cast<float>((i * 29u + 7u) % 41u) / 16.0f - 1.0f);
@@ -110,7 +112,7 @@ bool run_bpack(Device& device, const char* name, unsigned n, unsigned k) {
     }
     rknpu::Buffer native = device.allocate(expected_bytes);
     Program p(device);
-    p.pack_matmul_b_transposed(transposed, native);
+    p.pack_matmul_b_transposed(transposed, native, destination_zero_filled);
     p.submit();
     std::vector<std::uint16_t> got(static_cast<std::size_t>(npad) * kpad);
     native.read(got.data(), got.size() * 2u);
@@ -131,6 +133,55 @@ bool run_bpack(Device& device, const char* name, unsigned n, unsigned k) {
         }
     }
     std::printf("RK3588 B pack %s (N=%u K=%u): %d mismatches\n",
+                name, n, k, mismatches);
+    return mismatches == 0;
+}
+
+bool run_bpack_from_feature(Device& device, const char* name, unsigned n,
+                            unsigned k) {
+    if (k != 32u) {
+        std::printf("%s direct B test requires K=32\n", name);
+        return false;
+    }
+    // Feature [C=K][H=N][W=1] written from host as NCHW; feature_to_normal
+    // should produce the same native B bytes as packing a [N][K] normal.
+    std::vector<float> feature(static_cast<std::size_t>(k) * n);
+    for (std::size_t i = 0; i < feature.size(); ++i) {
+        feature[i] = q(static_cast<float>((i * 29u + 7u) % 41u) / 16.0f - 1.0f);
+    }
+    Tensor input = device.create_feature_tensor(
+        Shape({static_cast<int>(k), static_cast<int>(n), 1}));
+    device.write_feature(input, feature);
+    const std::size_t expected_bytes = device.matmul_b_storage_bytes(n, k);
+    Buffer native = device.allocate(expected_bytes);
+    Tensor normal = device.create_tensor(
+        native, TensorInfo{Shape({static_cast<int>(n), static_cast<int>(k)}),
+                           DType::Float16});
+    Program p(device);
+    p.feature_to_normal(input, normal);
+    p.submit();
+    const std::uint32_t npad = (n + 31u) & ~31u;
+    const std::uint32_t kpad = (k + 31u) & ~31u;
+    std::vector<std::uint16_t> got(static_cast<std::size_t>(npad) * kpad);
+    native.read(got.data(), got.size() * 2u);
+    std::vector<float> b(static_cast<std::size_t>(k) * n);
+    for (unsigned kk = 0; kk < k; ++kk)
+        for (unsigned nn = 0; nn < n; ++nn)
+            b[static_cast<std::size_t>(kk) * n + nn] =
+                feature[static_cast<std::size_t>(kk) * n + nn];
+    const std::vector<std::uint16_t> expected =
+        device.pack_matmul_weight_fp16(b, k, n);
+    int mismatches = 0;
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        if (got[i] != expected[i]) {
+            if (mismatches < 4) {
+                std::printf("%s direct B mismatch word %zu: got %04x expected %04x\n",
+                            name, i, got[i], expected[i]);
+            }
+            ++mismatches;
+        }
+    }
+    std::printf("RK3588 B pack %s from feature (N=%u K=%u): %d mismatches\n",
                 name, n, k, mismatches);
     return mismatches == 0;
 }
@@ -191,6 +242,9 @@ int main() {
         ok = run_f2n(device, "c400t400", 400, 400, true) && ok;
         ok = run_bpack(device, "n400k32", 400, 32) && ok;
         ok = run_bpack(device, "n64k400", 64, 400) && ok;
+        ok = run_bpack(device, "n400k32_zeroed", 400, 32, true) && ok;
+        ok = run_bpack(device, "n64k400_zeroed", 64, 400, true) && ok;
+        ok = run_bpack_from_feature(device, "n400k32_direct", 400, 32) && ok;
         ok = run_transpose(device, "c64t400", 64, 400) && ok;
         ok = run_transpose(device, "c400t400", 400, 400) && ok;
         if (!ok) return 1;

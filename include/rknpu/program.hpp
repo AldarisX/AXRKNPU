@@ -179,9 +179,13 @@ public:
     // Device-side B packing: convert a contiguous FP16 [N,K] matrix (B^T in
     // normal row-major layout) to the backend native MatMul B layout. RK356x
     // uses [N/8][K/16][8][16]; RK3588 uses [align32(N)/16][align32(K)/32][16][32]
-    // with zero-padded K tails. Uses DPU copies; it is a layout conversion.
+    // with zero-padded N rows and K tails. Uses DPU copies; it is a layout
+    // conversion. When destination_zero_filled is true the caller guarantees
+    // the destination padding is already zero (for example a freshly
+    // allocated buffer) and no zero-fill tasks are emitted.
     void pack_matmul_b_transposed(const Tensor& transposed,
-                                  const Buffer& native_b);
+                                  const Buffer& native_b,
+                                  bool destination_zero_filled = false);
 
     // Device-side layout transpose between a Feature tensor [C][H][W]
     // (C%16==0) and a contiguous normal FP16 matrix [T][C], T=H*W.
