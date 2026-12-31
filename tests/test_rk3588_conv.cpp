@@ -989,6 +989,69 @@ bool run_direct_offset_pool_concat_chain_case(Device& device) {
     return mismatches == 0;
 }
 
+bool run_conv2d_add_case(Device& device, const char* name, unsigned C,
+                         unsigned N, unsigned H, unsigned W, unsigned K,
+                         unsigned stride, unsigned pad, bool silu) {
+    const unsigned Hout = (H + 2 * pad - K) / stride + 1;
+    const unsigned Wout = (W + 2 * pad - K) / stride + 1;
+    const std::size_t in_elems = static_cast<std::size_t>(C) * H * W;
+    const std::size_t w_elems = static_cast<std::size_t>(N) * C * K * K;
+    const std::size_t out_elems = static_cast<std::size_t>(N) * Hout * Wout;
+    std::vector<float> in(in_elems), wt(w_elems), bias(N), residual(out_elems);
+    for (std::size_t i = 0; i < in_elems; ++i) in[i] = sample_in(i);
+    for (std::size_t i = 0; i < w_elems; ++i) wt[i] = sample_w(i + 17u);
+    for (std::size_t i = 0; i < out_elems; ++i)
+        residual[i] = quant(0.25f * std::sin(static_cast<float>(i) * 0.37f));
+    for (unsigned i = 0; i < N; ++i)
+        bias[i] = quant(0.02f * static_cast<float>(i % 5u) - 0.04f);
+    Tensor input = device.create_feature_tensor(
+        Shape({static_cast<int>(C), static_cast<int>(H), static_cast<int>(W)}));
+    device.write_feature(input, in);
+    Tensor res = device.create_feature_tensor(
+        Shape({static_cast<int>(N), static_cast<int>(Hout), static_cast<int>(Wout)}));
+    device.write_feature(res, residual);
+    Tensor out = device.create_feature_tensor(
+        Shape({static_cast<int>(N), static_cast<int>(Hout), static_cast<int>(Wout)}));
+    Tensor mid = device.create_feature_tensor(
+        Shape({static_cast<int>(N), static_cast<int>(Hout), static_cast<int>(Wout)}));
+    Tensor expect = device.create_feature_tensor(
+        Shape({static_cast<int>(N), static_cast<int>(Hout), static_cast<int>(Wout)}));
+    Conv2dAttrs attrs;
+    attrs.kernel = K;
+    attrs.stride = stride;
+    attrs.pad_top = attrs.pad_bottom = attrs.pad_left = attrs.pad_right = pad;
+    attrs.silu = silu;
+    {
+        Program ref(device);
+        ref.conv2d(input, wt, bias, mid, attrs);
+        ref.binary(rknpu::BinaryOp::Add, mid, res, expect);
+        ref.submit();
+    }
+    {
+        Program fused(device);
+        fused.conv2d_add(input, wt, bias, res, out, attrs);
+        fused.submit();
+    }
+    const std::vector<float> got = device.read_feature(out);
+    const std::vector<float> want = device.read_feature(expect);
+    double max_diff = 0.0;
+    int mismatches = 0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        const float diff = std::fabs(got[i] - want[i]);
+        if (diff > max_diff) max_diff = diff;
+        const float tol = 2.0e-3f + 1.0e-3f * std::fabs(want[i]);
+        if (diff > tol) {
+            if (mismatches < 8)
+                std::printf("conv2d_add %s mismatch %zu: got %g expected %g\n",
+                            name, i, got[i], want[i]);
+            ++mismatches;
+        }
+    }
+    std::printf("RK3588 conv2d_add %s: %d/%zu mismatches, max diff %g\n",
+                name, mismatches, got.size(), max_diff);
+    return mismatches == 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1069,6 +1132,14 @@ int main(int argc, char** argv) {
             ok = run_direct_offset_add_chain_case(device) && ok;
         if (g_filter == nullptr || std::strcmp(g_filter, "raw_direct_offset_pool_concat") == 0)
             ok = run_direct_offset_pool_concat_chain_case(device) && ok;
+        if (g_filter == nullptr || std::strcmp(g_filter, "conv2d_add") == 0) {
+            ok = run_conv2d_add_case(device, "serial silu", 32, 32, 8, 8, 3, 1, 1, true) && ok;
+            ok = run_conv2d_add_case(device, "serial no-silu", 32, 32, 8, 8, 3, 1, 1, false) && ok;
+            ok = run_conv2d_add_case(device, "c8 silu", 8, 16, 8, 8, 3, 1, 1, true) && ok;
+            ok = run_conv2d_add_case(device, "parallel silu", 64, 64, 40, 40, 3, 1, 1, true) && ok;
+            ok = run_conv2d_add_case(device, "parallel no-silu", 64, 64, 40, 40, 3, 1, 1, false) && ok;
+            ok = run_conv2d_add_case(device, "tiled silu", 32, 128, 20, 20, 3, 1, 1, true) && ok;
+        }
         ok = run_case(device, "raw_direct_offset_conv", 20, 20, 16, 32, 3, 1, 1, false, true, false, true, 0, true) && ok;
         ok = run_case(device, "raw_direct_offset_c256", 20, 20, 256, 256, 3, 1, 1, false, true, false, true, 0, true) && ok;
         ok = run_case(device, "raw_direct_offset_dw", 20, 20, 16, 16, 3, 1, 1, true, true, false, true, 0, true) && ok;

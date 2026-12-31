@@ -163,6 +163,29 @@
   更明显。配对基准（5 轮、正反顺序）：相对 round45 final 中位 1.046–1.086× /
   0.912–0.938×（再快约 5–9%）；相对 round42 final 累计 1.186–1.258× /
   0.783–0.856×（累计约 17–28%）。
+- RK3588 fused conv residual Add（`Program::conv2d_add`，实机验证）：dense
+  卷积（groups=1，C=8 或 C%16==0，N%8==0，不走输入通道分块，且不是
+  direct-offset SiLU）可把残差 Add 融合进卷积提交。这不是硬件 EW 融合：
+  legacy SiLU 卷积仍写 FP32 中间缓冲，FP32→FP16 转换写入私有 FP16 缓冲，
+  然后按 8 通道组追加 EW Add 任务（每个 8 通道组一个独立 DPU EW 任务；
+  用 C=8 的连续 8 通道区域避开空间带 notch）；无 SiLU 卷积则写私有 FP16
+  缓冲后同样追加 EW Add。Add 与 conv 同属一个并行组，pad 任务把每个核的
+  conv→convert→add 链对齐（与 conv→convert 的 pad 规则相同）；输出通道
+  tile 大小不一致时在缺少的轮次插入 pad 任务。形状不满足并行融合条件时
+  退化为 conv/convert 后的全特征 EW Add，语义不变。`Program::conv2d_add`
+  输出与独立 conv+Add 参考在 serial/parallel、SiLU/no-SiLU、48/48/32
+  不均分输出 tile 用例上 max diff 0。yolo.cpp 只在基线 direct-offset
+  未选中该卷积时融合，并把 fused Conv 视为 legacy 消费者（仍补偿输入
+  偏移），fused Add 作为普通 Add 参与偏移标记传播；`YOLO_RKNPU_FUSE_ADD=0`
+  可关闭。7 模型融合开/关的 CPU 对比统计完全一致，融合的 Add 数：best 6、
+  yolo11n 13、yolo11s 13、yolo26n 18、yolo26s 18、yolov8n 6、yolov8s 6。
+  5 轮带降温配对基准（每模型 10 s 间隔并监控温度，温度约 40–48°C；相对
+  round46 final）：best 1.022×/0.963×、yolo11n 1.019×/0.991×、
+  yolo11s 1.037×/0.973×、yolo26n 1.013×/1.002×、yolo26s 1.023×/0.986×、
+  yolov8n 1.014×/0.968×、yolov8s 1.024×/0.974×，约 1–3% 的稳定收益
+  （正序全部为正，反向多数确认更快；早期未降温的 3 轮测量噪声较大）。
+  9 轮带降温抽测 best/yolo11n/yolo26s/yolov8s 也一致为正
+  （1.032/0.985、1.012/1.006、1.020/0.981、1.024/0.989）。
 - RK3588 MaxPool（PPU）与最近邻 2× Upsample（DPU unpooling）（实机验证）：
   MaxPool 支持带 padding 的 k3/k5 等形状，W=20 的 5×5 s1 p2 会拆成两个
   strip 并带 notch；Upsample 支持 `[C][H][W]` 的多通道形状。Upsample 按
@@ -417,8 +440,11 @@ ctest --test-dir build --output-on-failure
   input_offset、depthwise、256→256 通道 tile，全部 0 mismatch（最大误差约
   0.003）。新增 `raw_direct_offset_add_chain`（direct+normal 经 Add 后接
   padded SiLU conv）与 `raw_direct_offset_pool_concat`（direct 经 MaxPool
-  与 Concat 后接 conv），最大误差分别约 0.001 与 0.00035。全量 `ctest`
-  37/37，约 77 s；yolo ctest 5/5，约 0.44 s。
+  与 Concat 后接 conv），最大误差分别约 0.001 与 0.00035。新增
+  `conv2d_add` RK3588 用例：serial/parallel 的 SiLU 与 no-SiLU 卷积、C=8
+  低通道卷积，以及输出通道 tile 不均分（48/48/32）的 tiled SiLU，全部
+  0 mismatch、max diff 0；全量 `ctest` 37/37，约 77.3 s（`rk3588_conv`
+  50.65 s）；yolo ctest 5/5，约 0.36 s。
 - `rk3588_pool_upsample`：通过，MaxPool（8×8×32 k5s1p2、20×20×64 k5s1p2、
   12×12×32 k3s1p1）与 Upsample（4×4×32、6×8×16、20×20×64）均 0 mismatch；
   `20x20x64` 覆盖 Upsample 通道组并行路径。

@@ -223,6 +223,10 @@ void build_conv_task(Program& program, const Conv2dJob& job,
     const std::uint32_t dma_con2 =
         compact_c3 ? job.w * (job.h - 1u) : job.w * (job.h - 4u);
     const bool direct_silu = silu && job.silu_direct_offset;
+    if (direct_silu && job.residual != nullptr) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 direct-offset SiLU does not support residual Add");
+    }
     const bool legacy_silu = silu && !direct_silu;
     const std::uint32_t full_plane_stride = hout * wout * 16u;
     const std::uint32_t surfaces =
@@ -426,10 +430,6 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
         throw Error(ErrorCode::Unsupported,
                     "RK3588 convolution padding exceeds its 4-bit field");
     }
-    if (job.residual != nullptr) {
-        throw Error(ErrorCode::Unsupported,
-                    "RK3588 fused conv residual Add is not implemented");
-    }
     if (job.silu_scaled || job.silu_scaled_keep) {
         throw Error(ErrorCode::Unsupported,
                     "RK3588 scaled SiLU is not implemented");
@@ -535,6 +535,25 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     require_region(weight_addr, weight_bytes, "convolution weight");
     require_region(output_addr, output_bytes, "convolution output");
 
+    const bool has_residual = job.residual != nullptr;
+    std::uint64_t residual_addr = 0;
+    if (has_residual) {
+        if (!job.residual->valid()) {
+            throw Error(ErrorCode::InvalidState,
+                        "RK3588 convolution residual buffer is not valid");
+        }
+        if (job.cout % 8u != 0u) {
+            throw Error(ErrorCode::Unsupported,
+                        "RK3588 fused conv residual Add requires cout % 8 == 0");
+        }
+        if (job.residual->size_bytes() < output_bytes) {
+            throw Error(ErrorCode::InvalidArgument,
+                        "RK3588 convolution residual buffer is smaller than its logical tensor");
+        }
+        residual_addr = checked_addr(*job.residual, "convolution residual");
+        require_region(residual_addr, output_bytes, "convolution residual");
+    }
+
     const bool has_bias = job.bias != nullptr;
     std::uint64_t bias_addr = 0;
     if (has_bias) {
@@ -593,6 +612,22 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
         intermediate_addr = checked_addr(intermediate, "convolution intermediate");
         require_region(intermediate_addr, intermediate_bytes,
                        "convolution intermediate");
+    }
+    Buffer conv_fp16_temp;
+    std::uint64_t conv_fp16_temp_addr = 0;
+    if (has_residual) {
+        const std::uint64_t temp_bytes =
+            static_cast<std::uint64_t>(storage_cout) * hout * wout * 2u;
+        if (temp_bytes > kAddressLimit) {
+            throw Error(ErrorCode::Unsupported,
+                        "RK3588 fused conv residual intermediate is too large");
+        }
+        conv_fp16_temp = DeviceAccess::allocate(device, temp_bytes, 0);
+        conv_fp16_temp_addr =
+            checked_addr(conv_fp16_temp,
+                         "convolution fused residual intermediate");
+        require_region(conv_fp16_temp_addr, temp_bytes,
+                       "convolution fused residual intermediate");
     }
 
     struct Tile {
@@ -794,9 +829,16 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     if (has_bias) {
         ProgramAccess::retain(program, *job.bias);
     }
+    if (has_residual) {
+        ProgramAccess::retain(program, *job.residual);
+        ProgramAccess::retain(program, conv_fp16_temp);
+    }
 
     const std::uint64_t full_plane_stride =
         static_cast<std::uint64_t>(hout) * wout * 16u;
+    const std::uint64_t conv_dest_addr =
+        legacy_silu ? intermediate_addr
+                    : (has_residual ? conv_fp16_temp_addr : output_addr);
     const std::uint32_t band_count =
         static_cast<std::uint32_t>(plan.bands.size());
     // The vendor keeps one CBUF split for the whole operator (sized for the
@@ -842,7 +884,7 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
                 : input_addr + static_cast<std::uint64_t>(band.in_start) *
                                    job.w * 16u;
         const std::uint64_t band_out_base =
-            (legacy_silu ? intermediate_addr : output_addr) +
+            conv_dest_addr +
             static_cast<std::uint64_t>(band.out_start) * wout * 16u;
         if (full_plane_stride > 0xffffffffu) {
             throw Error(ErrorCode::Unsupported,
@@ -914,7 +956,7 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
                             silu, depthwise, compact_c3, hout, wout, grains,
                             entries, cin_task, cout_task, load_lut);
             ++lut_conv_index;
-            if (fuse_convert) {
+            if (fuse_convert || has_residual) {
                 conv_regions.push_back(ConvOutputRegion{
                     tile.c0, cout_task, band.out_start, band.out_rows});
             }
@@ -926,7 +968,6 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     const std::size_t task_count = plan.bands.size() * tiles.size();
     const bool can_begin_direct = ProgramAccess::can_begin_parallel(program);
     const bool can_parallel_direct = task_count >= 2 && can_begin_direct;
-    std::uint64_t lut_scratch = 0;
     std::uint32_t parallel_cores = 1u;
     if (task_count >= 2) {
         const auto device_state = ProgramAccess::state(program).device;
@@ -965,6 +1006,13 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
         legacy_silu && task_count >= 2u && band_alignment_ok &&
         job.cout % 8u == 0u && parallel_cores >= 1u &&
         pad_tasks < parallel_cores;
+    // Fused residual Add: convert each conv band into a private FP16 region,
+    // then add the residual and write the graph output.  The converter and
+    // the matching add share the parallel group (round-robin places them on
+    // the same core in order), so no separate serial Add slice is emitted.
+    const bool add_fuse_ok =
+        has_residual && task_count >= 2u && band_alignment_ok &&
+        parallel_cores >= 1u && pad_tasks < parallel_cores;
     // A parallel group immediately after a PPU task would end the preceding
     // serial slice in the PPU, forcing the driver's ~100 ms cleanup reset.
     // When a large, fuseable convolution is blocked only by such a boundary,
@@ -991,24 +1039,80 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
         serial_lut_pending =
             ProgramAccess::state(program).core0_lut != silu_lut_ptr;
     }
-    if (can_parallel && silu && fuse_shape_ok && pad_tasks > 0u) {
-        lut_scratch =
-            ProgramAccess::lut_scratch_address(program, pad_tasks, 16u);
-    }
     fuse_convert = fuse_shape_ok && can_parallel;
+    // A residual Add is fused into the convolution's parallel group when the
+    // conv already produces per-band/per-tile tasks.  Convert each region into
+    // a private FP16 buffer, then add the residual per 8-channel group and
+    // write the graph output.  Tiny pad copies keep each core's
+    // conv -> convert -> add chain in order without an extra submission.
+    std::vector<std::uint32_t> region_groups;
+    bool region_groups_ok = false;
+    if (has_residual) {
+        region_groups.reserve(task_count);
+        bool ok = true;
+        for (std::size_t bi = 0; bi < plan.bands.size() && ok; ++bi) {
+            for (std::size_t ti = 0; ti < tiles.size(); ++ti) {
+                const std::size_t tile_index =
+                    dense_channel_tiles ? (ti + bi) % tiles.size() : ti;
+                const std::uint32_t ct = tiles[tile_index].ct;
+                if (ct == 0u || ct % 8u != 0u) {
+                    ok = false;
+                    break;
+                }
+                region_groups.push_back(ct / 8u);
+            }
+        }
+        region_groups_ok = ok && region_groups.size() == task_count;
+    }
+    std::uint32_t region_groups_max = 0u;
+    std::uint32_t region_groups_missing = 0u;
+    if (region_groups_ok) {
+        for (std::uint32_t g : region_groups)
+            region_groups_max = std::max(region_groups_max, g);
+        for (std::uint32_t g : region_groups)
+            region_groups_missing += region_groups_max - g;
+    }
+    const bool add_fuse_in_group =
+        add_fuse_ok && can_parallel && region_groups_ok &&
+        (!legacy_silu || fuse_convert);
+    std::uint64_t pad_slots_needed = 0;
+    if (can_parallel) {
+        if (fuse_convert) pad_slots_needed += pad_tasks;
+        if (add_fuse_in_group) {
+            pad_slots_needed += pad_tasks;
+            pad_slots_needed +=
+                static_cast<std::uint64_t>(pad_tasks) * region_groups_max;
+            pad_slots_needed += region_groups_missing;
+        }
+    }
+    if (pad_slots_needed > 0xffffffffu) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 convolution pad task count overflows");
+    }
+    if (pad_slots_needed > 0u) {
+        (void)ProgramAccess::lut_scratch_address(
+            program, static_cast<std::uint32_t>(pad_slots_needed), 16u);
+    }
+    const std::uint32_t pad_slot_limit =
+        static_cast<std::uint32_t>(pad_slots_needed);
+    std::uint32_t pad_slot = 0;
+    auto emit_pad = [&]() {
+        if (pad_slot >= pad_slot_limit) {
+            throw Error(ErrorCode::InvalidState,
+                        "RK3588 convolution pad task budget exceeded");
+        }
+        const Buffer& scratch = ProgramAccess::state(program).lut_scratch;
+        append_feature_copy(program, scratch, pad_slot * 16u,
+                            scratch, pad_slot * 16u, 1u, 1u, 8u);
+        ++pad_slot;
+    };
+    bool fused_add_emitted = false;
 
     if (can_parallel) {
         ParallelScope parallel_scope(program);
         emit_band_tasks();
-        if (fuse_convert && pad_tasks > 0u) {
-            const Buffer& scratch = ProgramAccess::state(program).lut_scratch;
-            for (std::uint32_t pad = 0; pad < pad_tasks; ++pad) {
-                append_feature_copy(
-                    program, scratch, pad * 16u, scratch,
-                    pad * 16u, 1u, 1u, 8u);
-            }
-        }
         if (fuse_convert) {
+            for (std::uint32_t pad = 0; pad < pad_tasks; ++pad) emit_pad();
             if (conv_regions.size() != task_count) {
                 throw Error(ErrorCode::InvalidState,
                             "RK3588 convolution region list is incomplete");
@@ -1021,14 +1125,67 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
                     static_cast<std::uint64_t>(region.c0 / 4u) *
                         full_plane_stride +
                     row_offset;
-                const std::uint64_t output_region =
-                    output_addr +
+                const std::uint64_t conversion_dest =
+                    has_residual ? conv_fp16_temp_addr : output_addr;
+                const std::uint64_t fp16_region =
+                    conversion_dest +
                     static_cast<std::uint64_t>(region.c0 / 8u) *
                         full_plane_stride +
                     row_offset;
+                const Buffer* convert_out =
+                    has_residual ? &conv_fp16_temp : job.output;
                 append_fp32_to_fp16_convert(
-                    program, intermediate, intermediate_region, *job.output,
-                    output_region, region.out_rows, wout, region.ct, hout);
+                    program, intermediate, intermediate_region, *convert_out,
+                    fp16_region, region.out_rows, wout, region.ct, hout);
+            }
+        }
+        if (add_fuse_in_group) {
+            bool ok = conv_regions.size() == task_count && region_groups_ok;
+            for (std::size_t i = 0; ok && i < conv_regions.size(); ++i) {
+                if (conv_regions[i].ct == 0u ||
+                    conv_regions[i].ct % 8u != 0u ||
+                    conv_regions[i].ct / 8u != region_groups[i])
+                    ok = false;
+            }
+            if (ok) {
+                for (std::uint32_t pad = 0; pad < pad_tasks; ++pad) emit_pad();
+                for (std::uint32_t g = 0; g < region_groups_max; ++g) {
+                    for (std::size_t i = 0; i < conv_regions.size(); ++i) {
+                        if (g >= region_groups[i]) {
+                            emit_pad();
+                            continue;
+                        }
+                        const ConvOutputRegion& region = conv_regions[i];
+                        const std::uint64_t row_offset =
+                            static_cast<std::uint64_t>(region.out_start) *
+                            wout * 16u;
+                        const std::uint64_t offset =
+                            (static_cast<std::uint64_t>(region.c0 / 8u) + g) *
+                                full_plane_stride +
+                            row_offset;
+                        const std::uint64_t view_bytes =
+                            static_cast<std::uint64_t>(region.out_rows) *
+                            wout * 16u;
+                        Buffer a = DeviceAccess::view(conv_fp16_temp, offset,
+                                                      view_bytes);
+                        Buffer b = DeviceAccess::view(*job.residual, offset,
+                                                      view_bytes);
+                        Buffer c = DeviceAccess::view(*job.output, offset,
+                                                      view_bytes);
+                        ElementwiseJob add;
+                        add.input_a = &a;
+                        add.input_b = &b;
+                        add.output = &c;
+                        add.h = region.out_rows;
+                        add.w = wout;
+                        add.c = 8u;
+                        add.op = ElementwiseOp::Add;
+                        encode_elementwise(program, add);
+                    }
+                    for (std::uint32_t pad = 0; pad < pad_tasks; ++pad)
+                        emit_pad();
+                }
+                fused_add_emitted = true;
             }
         }
     } else {
@@ -1039,6 +1196,10 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     }
 
     if (legacy_silu && !fuse_convert) {
+        const std::uint64_t conversion_dest =
+            has_residual ? conv_fp16_temp_addr : output_addr;
+        const Buffer* convert_out =
+            has_residual ? &conv_fp16_temp : job.output;
         if (convert_tiles.size() >= 2u &&
             ProgramAccess::can_begin_parallel(program)) {
             ParallelScope parallel(program);
@@ -1048,18 +1209,30 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
                     static_cast<std::uint64_t>(band.c0 / 4u) *
                         full_plane_stride;
                 const std::uint64_t output_band =
-                    output_addr +
+                    conversion_dest +
                     static_cast<std::uint64_t>(band.c0 / 8u) *
                         full_plane_stride;
                 append_fp32_to_fp16_convert(
-                    program, intermediate, intermediate_band, *job.output,
+                    program, intermediate, intermediate_band, *convert_out,
                     output_band, hout, wout, band.ct);
             }
         } else {
             append_fp32_to_fp16_convert(program, intermediate,
-                                        intermediate_addr, *job.output,
-                                        output_addr, hout, wout, job.cout);
+                                        intermediate_addr, *convert_out,
+                                        conversion_dest, hout, wout,
+                                        job.cout);
         }
+    }
+    if (has_residual && !fused_add_emitted) {
+        ElementwiseJob add;
+        add.input_a = &conv_fp16_temp;
+        add.input_b = job.residual;
+        add.output = job.output;
+        add.h = hout;
+        add.w = wout;
+        add.c = job.cout;
+        add.op = ElementwiseOp::Add;
+        encode_elementwise(program, add);
     }
 }
 
