@@ -82,7 +82,9 @@
   一个 16 通道输出原子的完整 `C*K*K` 权重块所需 bank（且不少于 3 个），
   depthwise 预留 1 个；其余 bank 给特征 band，空间 band 划分固定使用最大
   band 的输入字节数计算 CBUF 划分，并在同一算子的所有 band 间共用。C 过大
-  导致单任务放不下 kernel 行时，由库的 host-weight `Program::conv2d` 按
+  导致单任务放不下 kernel 行时（`conv2d_channel_plan` 仅在单块不可行时才要求
+  分块；单块可行时即使 band 数大于 4 也保持单块，避免 Split+Add+SiLU 额外组），
+  由库的 host-weight `Program::conv2d` 按
   `Architecture::conv2d_channel_plan` 划分为 128 通道块并在设备侧 Add 累加
   部分和（与厂商策略一致）；compact C3 输入与 MatMul B 打包缓冲尺寸由
   `Device` 的尺寸查询接口给出，yolo.cpp 后端不再包含 SoC 分支或布局公式。
@@ -312,8 +314,10 @@ ctest --test-dir build --output-on-failure
   SiLU。最大误差 ≤0.004。另新增 `n4`（C=16→4 k1）、`c512n64`（512→64
   k3s1p1 20×20 SiLU）、`c256n256`（256→256 k3s1p1 20×20 SiLU），以及
   host-weight 单块/分块用例 `raw_dense_silu`、`raw_dw_silu`、`raw_tiled_silu`
-  （C=256,N=16,H=32,W=72,k3s2，触发 {128,128} 分块）和 `raw_tiled`，均 0
-  mismatch。`c80h80`/`dw80h80`（512000 元素）、`c64n64h80`（409600
+  （C=256,N=16,H=32,W=72,k3s2，单块可行，不再触发通道分块）和 `raw_tiled`，
+  以及真正不可单块的 `raw_chan_tiled_silu`/`raw_chan_tiled`
+  （C=768,N=16,H=4,W=36,k3s1p1，{128×6} 分块），均 0 mismatch。
+  `c80h80`/`dw80h80`（512000 元素）、`c64n64h80`（409600
   元素）、`c16n16h160` 与 `c16n32h160`（409600 元素，N=16/32）以及
   `c16n16h80`（204800 元素）覆盖了并行 FP32→FP16 转换路径；
   `c64n64h40`（59M MAC、单 band）

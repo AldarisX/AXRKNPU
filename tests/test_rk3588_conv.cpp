@@ -300,6 +300,8 @@ int main(int argc, char** argv) {
         ok = run_case(device, "raw_dw_silu", 20, 20, 16, 16, 3, 1, 1, true, true, false, true) && ok;
         ok = run_case(device, "raw_tiled_silu", 32, 72, 256, 16, 3, 2, 1, false, true, false, true) && ok;
         ok = run_case(device, "raw_tiled", 32, 72, 256, 16, 3, 2, 1, false, false, false, true) && ok;
+        ok = run_case(device, "raw_chan_tiled_silu", 4, 36, 768, 16, 3, 1, 1, false, true, false, true) && ok;
+        ok = run_case(device, "raw_chan_tiled", 4, 36, 768, 16, 3, 1, 1, false, false, false, true) && ok;
         ok = run_case(device, "dw80", 20, 20, 80, 80, 3, 1, 1, true, true, false) && ok;
         ok = run_case(device, "dw80_nosilu", 20, 20, 80, 80, 3, 1, 1, true, false, false) && ok;
         ok = run_case(device, "dw80_40", 40, 40, 80, 80, 3, 1, 1, true, true, false) && ok;

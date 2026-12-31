@@ -7,8 +7,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <limits>
 #include <string>
 #include <vector>
@@ -1101,10 +1099,12 @@ Conv2dChannelPlan conv2d_channel_plan(const Conv2dJob& job) {
         chunk_feasibility(job, hout, wout, job.cin);
     const std::uint32_t groups = job.cin / 16u;
     std::uint32_t nchunks = 1;
-    if (job.cin > 128u && (!single.feasible || single.bands > 4u)) {
-        nchunks = (job.cin + 127u) / 128u;
-    } else if (!single.feasible && job.cin > 16u) {
-        nchunks = 2u;
+    if (!single.feasible) {
+        if (job.cin > 128u) {
+            nchunks = (job.cin + 127u) / 128u;
+        } else if (job.cin > 16u) {
+            nchunks = 2u;
+        }
     }
     bool all_ok = false;
     while (nchunks >= 2u && nchunks <= groups) {

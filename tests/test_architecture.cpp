@@ -101,9 +101,15 @@ int main() {
 
         auto plan3588 = rk3588->conv2d_channel_plan(
             conv_job(32, 72, 256, 16, 3, 2, 1, false));
-        require(plan3588.required && plan3588.chunks.size() == 2 &&
-                    plan3588.chunks[0] == 128 && plan3588.chunks[1] == 128,
-                "RK3588 CBUF/band channel tiling plan");
+        require(!plan3588.required && plan3588.chunks.empty(),
+                "RK3588 single chunk when feasible even with many bands");
+        auto plan3588_infeasible = rk3588->conv2d_channel_plan(
+            conv_job(4, 36, 768, 16, 3, 1, 1, false));
+        require(plan3588_infeasible.required &&
+                    plan3588_infeasible.chunks.size() == 6 &&
+                    plan3588_infeasible.chunks[0] == 128 &&
+                    plan3588_infeasible.chunks[5] == 128,
+                "RK3588 infeasible single chunk falls back to 128-channel tiling");
         auto plan3588_small = rk3588->conv2d_channel_plan(
             conv_job(8, 8, 16, 16, 3, 1, 1, false));
         require(!plan3588_small.required && plan3588_small.chunks.empty(),
