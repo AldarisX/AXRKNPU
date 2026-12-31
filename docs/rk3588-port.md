@@ -57,7 +57,14 @@
   时，会按 8 通道带拆成最多 3 个并行任务：`C>32` 与 `C=16` 的门槛为
   409600 元素，`C=32` 的门槛为 204800 元素，其他小于 32 的通道数门槛
   保持 512000 元素；更小的尺寸保持单任务串行。该路径让高分辨率残差 Add
-  使用多核，同时避免 C16/C32 小尺寸 Add 的并行开销。
+  使用多核，同时避免 C16/C32 小尺寸 Add 的并行开销。逐元素任务还支持
+  `ElementwiseJob::plane_stride_bytes`：在大特征的空间 band 上执行时，视图
+  按 band 行偏移，`0x40c0` 写完整平面字节数，A/B RDMA notch `0x504c`/
+  `0x506c` 写 `(全高 - band 行数) * W * 16`，`0x4024`/`0x5040` 保持 band
+  平面步长（用完整平面步长写 `0x4024`/`0x5040` 会写错通道平面）。卷积融合
+  残差 Add 因此每个 band/tile 只发一个 EW Add 任务覆盖其全部 8 通道平面，
+  宽输出任务数大幅下降（如 yolo26s SPPF.cv2 的 512 通道 3 band 从 192 个
+  Add 任务降至 3 个；该切片总任务 198→9，位置编码/残差切片 30→9）。
 - RKNN Toolkit2 逆向核对（2026-12-30）：在 arm64 上使用 rknn-toolkit2 2.5.0，
   构造 ONNX 的纯 Conv、Conv+Add、广播 Add 等模型并转换；`.rknn` 中的寄存器
   命令与 AXRKNPU 的 64-bit `encode_register` 布局一致，可直接解码。确认
@@ -167,12 +174,14 @@
   卷积（groups=1，C=8 或 C%16==0，N%8==0，不走输入通道分块，且不是
   direct-offset SiLU）可把残差 Add 融合进卷积提交。这不是硬件 EW 融合：
   legacy SiLU 卷积仍写 FP32 中间缓冲，FP32→FP16 转换写入私有 FP16 缓冲，
-  然后按 8 通道组追加 EW Add 任务（每个 8 通道组一个独立 DPU EW 任务；
-  用 C=8 的连续 8 通道区域避开空间带 notch）；无 SiLU 卷积则写私有 FP16
-  缓冲后同样追加 EW Add。Add 与 conv 同属一个并行组，pad 任务把每个核的
-  conv→convert→add 链对齐（与 conv→convert 的 pad 规则相同）；输出通道
-  tile 大小不一致时在缺少的轮次插入 pad 任务。形状不满足并行融合条件时
-  退化为 conv/convert 后的全特征 EW Add，语义不变。`Program::conv2d_add`
+  然后按 band/tile 追加 EW Add 任务（每个 band/tile 一个任务覆盖其全部
+  8 通道平面，使用完整平面步长和 A/B notch；不再为每个 8 通道组单独发
+  任务）；无 SiLU 卷积则写私有 FP16 缓冲后同样追加 EW Add。Add 与 conv
+  同属一个并行组，pad 任务把每个核的 conv→convert→add 链对齐（与
+  conv→convert 的 pad 规则相同）；输出通道 tile 大小不一致时用 pad 补
+  齐轮次。形状不满足并行融合条件时退化为 conv/convert 后的全特征 EW
+  Add，语义不变。每个 band 一个 Add 使宽输出任务数大幅减少（yolo26s
+  的 512 通道 SPPF.cv2 从 198 个任务降到 9 个）。`Program::conv2d_add`
   输出与独立 conv+Add 参考在 serial/parallel、SiLU/no-SiLU、48/48/32
   不均分输出 tile 用例上 max diff 0。yolo.cpp 只在基线 direct-offset
   未选中该卷积时融合，并把 fused Conv 视为 legacy 消费者（仍补偿输入
@@ -285,26 +294,35 @@
 - RK3588 并行批次（`Program::begin_parallel_batch`/`begin_batch_lane`/
   `end_batch_lane`/`end_parallel_batch`，实机验证）：一个 `Program` 内可声明
   多条互相独立的 lane，`submit()` 按序号合并各 lane 的调度切片：把该序号上
-  各 lane 的每核任务链作为一个独立链，轮流分配到最多硬件核数上（单核串行
-  lane 因此能分散到不同核；各链内部顺序与 LUT 重载不变），合并切片末尾只做
-  一个屏障。切片数量不同的 lane 在较短 lane 耗尽后自然退出；切片末尾是
+  各 lane 的每核任务链作为一个独立链，按链的任务数从长到短贪心分配到当前
+  负载最小的核（最多硬件核数；单核串行 lane 因此能分散到不同核；各链内部
+  顺序与 LUT 重载不变），合并切片末尾只做一个屏障。切片数量不同的 lane 在较短 lane 耗尽后自然退出；切片末尾是
   需要驱动复位的 PPU 任务时不合并；少于两条非空 lane 的批次按常规提交。
   `begin_batch_lane`/`end_parallel_batch` 会清除 `core0_lut` 跟踪，保证合并
   重排后后续串行 LUT 用户重新装表。yolo.cpp 的 attention 把每个 head 的 q
   分支（qT、QK、softmax、probsT）和 v 分支（vT、vF2N、vPack）拆成独立
   lane，同一 head 的 q/v 与各 head 的同序号切片合并，PV 卷积再由第二个批次
   跨 head 合并，因此 attention 每块的切片数从 11 降到 5–7（attention 不使用
-  融合 SiLU，LUT 状态无影响）。detect head 的三个尺度分支按卷积 run 自动
+  融合 SiLU，LUT 状态无影响）；v_flat concat 也作为一条 lane 并入第一个
+  批次，不再单独占一个切片；C2PSA.chunk 等 16 通道对齐的通道 Split 改为
+  零拷贝视图，不发射拷贝任务。detect head 的三个尺度分支按卷积 run 自动
   识别为 lane，并在每个 run 内按数据依赖拆出互不依赖的连续子链（如一个
   尺度内的 cv2/cv3 分支）作为独立 lane，跨尺度的同序号切片合并，夹在 run
   之间的节点（如 Concat）延后发射；只对含多个 run 的簇启用子链拆分，避免
-  打断单核串行长链。yolo11n 的切片数累计从 84 降到 60，yolo26s 从 184 降到
-  101；7 个模型的 CPU 对比统计和输出行与改动前完全一致。带降温 3 轮正反
+  打断单核串行长链。yolo11n 的切片数累计从 84 降到 58，yolo26s 从 184 降到
+  98（round52 的 split 视图与 v_flat 入批再降 2/3 个切片）；7 个模型的 CPU
+  对比统计和输出行与改动前完全一致。带降温 3 轮正反
   配对（相对 round50；正序 A=round50/B=round51，>1 为 round51 快；反序
   相反）：yolo11n 1.027×/0.953×、yolo26s 1.043×/0.980×、yolov8s
   1.018×/0.982×、best 1.018×/0.987×、yolo11s 1.022×/0.981×、yolo26n
   1.062×/0.962×、yolov8n 1.020×/0.987×，约 2%～6% 的收益（yolo26n 最
-  明显）。基准每模型 10 s 间隔并监控温度（约 40–44°C）。direct-offset SiLU
+  明显）。round52（LPT 链均衡、融合残差 Add 每 region 单任务与上述 yolo
+  切片优化）3 轮正反配对（相对 round51；正序 A=round51/B=round52，>1 为
+  round52 快）：yolo11n 1.025×/0.963×、yolo26s 1.012×/0.990×、yolov8s
+  0.999×/1.007×、best 0.994×/1.011×、yolo11s 1.009×/0.999×、yolo26n
+  1.041×/0.980×、yolov8n 1.010×/1.012×，整体约 0～4%（yolo11n/yolo26n
+  较明显），yolov8s/best 在噪声内。基准每模型 10 s 间隔并监控温度（约
+  38–44°C）。direct-offset SiLU
   卷积（无 FP32 中间缓冲）在 PPU 之后
   被阻塞时也通过 `lut_scratch` 插入一个微型 DPU copy 桥接任务，使其
   task_count≥2 的并行计划不再退化为串行（SPPF.cv2 512→256 1×1）。
@@ -468,11 +486,13 @@ ctest --test-dir build --output-on-failure
   padded SiLU conv）与 `raw_direct_offset_pool_concat`（direct 经 MaxPool
   与 Concat 后接 conv），最大误差分别约 0.001 与 0.00035。新增
   `conv2d_add` RK3588 用例：serial/parallel 的 SiLU 与 no-SiLU 卷积、C=8
-  低通道卷积，以及输出通道 tile 不均分（48/48/32）的 tiled SiLU，全部
-  0 mismatch、max diff 0；`rk3588_conv_parallel` 新增 parallel batch
-  用例（两条独立 conv lane 合并、切片数量不一致的 lane 合并、API 状态校验），
-  输出 max diff 0。全量 `ctest` 37/37，约 77.2 s（`rk3588_conv` 50.64 s）；
-  yolo ctest 5/5，约 0.40 s。
+  低通道卷积、输出通道 tile 不均分（48/48/32）的 tiled SiLU，以及新增的
+  宽输出空间 band 用例（`wide banded silu` 32→64、100×64 两个 band，
+  `wide banded no-silu`，`wide banded tiled silu` 32→128、160×40 两个 band
+  × 三个通道 tile），全部 0 mismatch、max diff 0；`rk3588_conv_parallel`
+  新增 parallel batch 用例（两条独立 conv lane 合并、切片数量不一致的 lane
+  合并、API 状态校验），输出 max diff 0。全量 `ctest` 37/37，约 77.7 s
+  （`rk3588_conv` 51.22 s）；yolo ctest 5/5，约 0.56 s。
 - `rk3588_pool_upsample`：通过，MaxPool（8×8×32 k5s1p2、20×20×64 k5s1p2、
   12×12×32 k3s1p1）与 Upsample（4×4×32、6×8×16、20×20×64）均 0 mismatch；
   `20x20x64` 覆盖 Upsample 通道组并行路径。

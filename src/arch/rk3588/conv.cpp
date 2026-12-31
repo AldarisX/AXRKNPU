@@ -1074,26 +1074,13 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
         }
         region_groups_ok = ok && region_groups.size() == task_count;
     }
-    std::uint32_t region_groups_max = 0u;
-    std::uint32_t region_groups_missing = 0u;
-    if (region_groups_ok) {
-        for (std::uint32_t g : region_groups)
-            region_groups_max = std::max(region_groups_max, g);
-        for (std::uint32_t g : region_groups)
-            region_groups_missing += region_groups_max - g;
-    }
     const bool add_fuse_in_group =
         add_fuse_ok && can_parallel && region_groups_ok &&
         (!legacy_silu || fuse_convert);
     std::uint64_t pad_slots_needed = 0;
     if (can_parallel) {
         if (fuse_convert) pad_slots_needed += pad_tasks;
-        if (add_fuse_in_group) {
-            pad_slots_needed += pad_tasks;
-            pad_slots_needed +=
-                static_cast<std::uint64_t>(pad_tasks) * region_groups_max;
-            pad_slots_needed += region_groups_missing;
-        }
+        if (add_fuse_in_group) pad_slots_needed += pad_tasks;
     }
     if (pad_slots_needed > 0xffffffffu) {
         throw Error(ErrorCode::Unsupported,
@@ -1158,42 +1145,40 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
                     ok = false;
             }
             if (ok) {
+                // One EW Add task per band/tile covers all of its 8-channel
+                // planes with the full-plane stride; the previous per-plane
+                // loop emitted dozens of tiny add tasks for wide outputs.
                 for (std::uint32_t pad = 0; pad < pad_tasks; ++pad) emit_pad();
-                for (std::uint32_t g = 0; g < region_groups_max; ++g) {
-                    for (std::size_t i = 0; i < conv_regions.size(); ++i) {
-                        if (g >= region_groups[i]) {
-                            emit_pad();
-                            continue;
-                        }
-                        const ConvOutputRegion& region = conv_regions[i];
-                        const std::uint64_t row_offset =
-                            static_cast<std::uint64_t>(region.out_start) *
+                for (const ConvOutputRegion& region : conv_regions) {
+                    const std::uint64_t row_offset =
+                        static_cast<std::uint64_t>(region.out_start) *
+                        wout * 16u;
+                    const std::uint64_t offset =
+                        static_cast<std::uint64_t>(region.c0 / 8u) *
+                            full_plane_stride +
+                        row_offset;
+                    const std::uint64_t view_bytes =
+                        (static_cast<std::uint64_t>(region.ct / 8u) - 1u) *
+                            full_plane_stride +
+                        static_cast<std::uint64_t>(region.out_rows) *
                             wout * 16u;
-                        const std::uint64_t offset =
-                            (static_cast<std::uint64_t>(region.c0 / 8u) + g) *
-                                full_plane_stride +
-                            row_offset;
-                        const std::uint64_t view_bytes =
-                            static_cast<std::uint64_t>(region.out_rows) *
-                            wout * 16u;
-                        Buffer a = DeviceAccess::view(conv_fp16_temp, offset,
-                                                      view_bytes);
-                        Buffer b = DeviceAccess::view(*job.residual, offset,
-                                                      view_bytes);
-                        Buffer c = DeviceAccess::view(*job.output, offset,
-                                                      view_bytes);
-                        ElementwiseJob add;
-                        add.input_a = &a;
-                        add.input_b = &b;
-                        add.output = &c;
-                        add.h = region.out_rows;
-                        add.w = wout;
-                        add.c = 8u;
-                        add.op = ElementwiseOp::Add;
-                        encode_elementwise(program, add);
-                    }
-                    for (std::uint32_t pad = 0; pad < pad_tasks; ++pad)
-                        emit_pad();
+                    Buffer a = DeviceAccess::view(conv_fp16_temp, offset,
+                                                  view_bytes);
+                    Buffer b = DeviceAccess::view(*job.residual, offset,
+                                                  view_bytes);
+                    Buffer c = DeviceAccess::view(*job.output, offset,
+                                                  view_bytes);
+                    ElementwiseJob add;
+                    add.input_a = &a;
+                    add.input_b = &b;
+                    add.output = &c;
+                    add.h = region.out_rows;
+                    add.w = wout;
+                    add.c = region.ct;
+                    add.op = ElementwiseOp::Add;
+                    add.plane_stride_bytes = static_cast<std::uint32_t>(
+                        full_plane_stride);
+                    encode_elementwise(program, add);
                 }
                 fused_add_emitted = true;
             }

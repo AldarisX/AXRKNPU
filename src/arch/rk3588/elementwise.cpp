@@ -82,14 +82,30 @@ void encode_elementwise(Program& program, const ElementwiseJob& job) {
     // A broadcast B operand is a compact per-channel FP16 vector [C].
     const std::uint64_t b_bytes =
         job.broadcast_b ? static_cast<std::uint64_t>(job.c) * 2u : bytes;
+    const std::uint32_t band_plane = width * 16u;
+    const std::uint32_t full_plane =
+        job.plane_stride_bytes != 0u ? job.plane_stride_bytes : band_plane;
+    if (job.plane_stride_bytes != 0u &&
+        (job.plane_stride_bytes < band_plane ||
+         (job.plane_stride_bytes % 16u) != 0u)) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "RK3588 elementwise plane stride is out of range");
+    }
+    const std::uint32_t plane_gap = full_plane - band_plane;
+    const std::uint64_t required_span =
+        job.plane_stride_bytes != 0u
+            ? (static_cast<std::uint64_t>(job.c) / 8u - 1u) * full_plane +
+                  static_cast<std::uint64_t>(width) * 16u
+            : bytes;
     if (!job.input_a->valid() || !job.input_b->valid() ||
         !job.output->valid()) {
         throw Error(ErrorCode::InvalidState,
                     "RK3588 elementwise buffers are not valid");
     }
-    if (job.input_a->size_bytes() < bytes ||
-        job.input_b->size_bytes() < b_bytes ||
-        job.output->size_bytes() < bytes) {
+    if (job.input_a->size_bytes() < required_span ||
+        job.input_b->size_bytes() <
+            (job.broadcast_b ? b_bytes : required_span) ||
+        job.output->size_bytes() < required_span) {
         throw Error(ErrorCode::InvalidArgument,
                     "RK3588 elementwise buffer is smaller than its logical feature");
     }
@@ -109,6 +125,7 @@ void encode_elementwise(Program& program, const ElementwiseJob& job) {
     // parallel group unless the caller already placed this task inside a
     // parallel group (for example Softmax's own channel-band stages).
     const bool can_split =
+        job.plane_stride_bytes == 0u &&
         ProgramAccess::state(program).active_parallel_group == 0u &&
         ProgramAccess::can_begin_parallel(program) &&
         job.c >= 16u && job.c % 8u == 0u &&
@@ -160,7 +177,17 @@ void encode_elementwise(Program& program, const ElementwiseJob& job) {
     const std::uint32_t ew_cfg =
         ew_cfg_for(job.op, width > 1u, job.broadcast_b);
     const bool is_div = job.op == ElementwiseOp::Div;
-    const std::uint32_t plane_stride = width * 16u;
+    // Band geometry inside a wider feature: the output plane advance is the
+    // full-plane size, and both RDMA operands skip the gap between the band's
+    // rows and the next plane with their notch fields.  The DPU surface stride
+    // (0x40c0) must also be the full-plane size; leaving it at the band size
+    // writes every later channel plane at the wrong address.
+    const std::uint32_t plane_stride = band_plane;
+    const std::uint32_t dpu_output_stride = band_plane;
+    const std::uint32_t dpu_surface_stride = full_plane;
+    const std::uint32_t dpu_notch = 0u;
+    const std::uint32_t mrdma_notch = plane_gap;
+    const std::uint32_t erdma_notch = plane_gap;
     const std::uint32_t channels = job.c;
 
     std::vector<std::uint64_t> body;
@@ -180,10 +207,10 @@ void encode_elementwise(Program& program, const ElementwiseJob& job) {
     d(0x4010, 0x48000002u);  // FP16 in/proc/out
     d(0x4014, 0u);
     d(0x4020, static_cast<std::uint32_t>(c_addr));
-    d(0x4024, plane_stride);
+    d(0x4024, dpu_output_stride);
     d(0x4030, job.w - 1u);
     d(0x4034, job.h - 1u);
-    d(0x4038, 0u);
+    d(0x4038, dpu_notch);
     d(0x403c, ((channels - 1u) << 16) | (channels - 1u));
     d(0x4040, 0x53u);    // BS bypass
     d(0x4044, 0u);
@@ -207,7 +234,7 @@ void encode_elementwise(Program& program, const ElementwiseJob& job) {
     for (std::uint32_t reg = 0x4090; reg <= 0x40acu; reg += 4u) {
         d(reg, 0u);
     }
-    d(0x40c0, plane_stride);
+    d(0x40c0, dpu_surface_stride);
     d(0x40c4, 0u);
     for (std::uint32_t reg = 0x4100; reg <= 0x412cu; reg += 4u) {
         d(reg, 0u);
@@ -231,10 +258,10 @@ void encode_elementwise(Program& program, const ElementwiseJob& job) {
     r(0x5038, static_cast<std::uint32_t>(b_addr));
     r(0x5044, is_div ? 0x17841u : 0x17849u);
     r(0x5048, 0u);
-    r(0x504c, 0u);
+    r(0x504c, mrdma_notch);
     r(0x5064, 0u);
     r(0x5068, 0x01010101u);
-    r(0x506c, 0u);
+    r(0x506c, erdma_notch);
 
     ProgramAccess::retain(program, *job.input_a);
     ProgramAccess::retain(program, *job.input_b);

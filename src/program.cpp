@@ -401,13 +401,34 @@ void Program::submit() {
                 }
                 const std::size_t cores = std::min<std::size_t>(
                     max_cores, std::max<std::size_t>(1u, chains.size()));
+                // Greedy longest-chain-first assignment balances unequal
+                // chains (for example a serial multi-task sub-chain next to
+                // single-task parallel lanes) much better than round-robin,
+                // while every chain keeps its internal task order and LUT
+                // reloads unchanged. Chains in one slice are independent.
+                std::vector<std::size_t> chain_order(chains.size());
+                for (std::size_t i = 0; i < chains.size(); ++i)
+                    chain_order[i] = i;
+                std::stable_sort(chain_order.begin(), chain_order.end(),
+                                 [&](std::size_t a, std::size_t b) {
+                                     return chains[a].range->count >
+                                            chains[b].range->count;
+                                 });
+                std::vector<std::vector<std::size_t>> assigned(cores);
+                std::vector<std::size_t> load(cores, 0u);
+                for (std::size_t ci : chain_order) {
+                    std::size_t best = 0;
+                    for (std::size_t core = 1; core < cores; ++core)
+                        if (load[core] < load[best]) best = core;
+                    assigned[best].push_back(ci);
+                    load[best] += chains[ci].range->count;
+                }
                 JobSlice merged;
                 merged.order.reserve(total);
                 for (std::size_t core = 0; core < cores; ++core) {
                     const std::uint32_t merged_begin =
                         static_cast<std::uint32_t>(merged.order.size());
-                    for (std::size_t ci = core; ci < chains.size();
-                         ci += cores) {
+                    for (std::size_t ci : assigned[core]) {
                         const ChainRef& chain = chains[ci];
                         for (std::uint32_t q = 0; q < chain.range->count; ++q) {
                             merged.order.push_back(

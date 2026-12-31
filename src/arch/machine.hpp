@@ -225,6 +225,11 @@ struct ElementwiseJob {
     // When true, input_b is a per-channel Feature tensor [C,1,1] and is
     // broadcast over the H*W pixels of input_a.
     bool broadcast_b = false;
+    // Optional stride in bytes between successive 8-channel C2 planes.  Zero
+    // keeps the default contiguous width*16 layout.  A non-zero value lets a
+    // caller process a spatial band inside a larger feature: the buffers are
+    // viewed at the band row offset and the stride is the full-plane size.
+    uint32_t plane_stride_bytes = 0;
 };
 
 struct SoftmaxJob {

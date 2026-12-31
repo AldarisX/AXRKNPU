@@ -1139,6 +1139,9 @@ int main(int argc, char** argv) {
             ok = run_conv2d_add_case(device, "parallel silu", 64, 64, 40, 40, 3, 1, 1, true) && ok;
             ok = run_conv2d_add_case(device, "parallel no-silu", 64, 64, 40, 40, 3, 1, 1, false) && ok;
             ok = run_conv2d_add_case(device, "tiled silu", 32, 128, 20, 20, 3, 1, 1, true) && ok;
+            ok = run_conv2d_add_case(device, "wide banded silu", 32, 64, 100, 64, 3, 1, 1, true) && ok;
+            ok = run_conv2d_add_case(device, "wide banded no-silu", 32, 64, 100, 64, 3, 1, 1, false) && ok;
+            ok = run_conv2d_add_case(device, "wide banded tiled silu", 32, 128, 160, 40, 3, 1, 1, true) && ok;
         }
         ok = run_case(device, "raw_direct_offset_conv", 20, 20, 16, 32, 3, 1, 1, false, true, false, true, 0, true) && ok;
         ok = run_case(device, "raw_direct_offset_c256", 20, 20, 256, 256, 3, 1, 1, false, true, false, true, 0, true) && ok;
