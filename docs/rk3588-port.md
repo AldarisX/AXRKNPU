@@ -91,11 +91,12 @@
   depthwise 在单 band 放不下时按 32/32/16 通道 tile 拆分，共用 band 计划；
   输出平面按 8 通道 Feature 存储，要求输出 `H*W` 为 4 倍数（C3 还要求
   `W%8==0`）。C=80、C=128 等 `DATA_SIZE1` 高位按 `(C-1)&0x3f` 编码。
-  多 band/tile 任务会进入并行组；融合 SiLU 时为每个参与核各复制一条 LUT
-  loader（共 3 条，使用独立 scratch 槽），loader 排在同一并行组最前面，
-  保证各核先加载 LUT 再执行 band。并行组每次都会重新加载 LUT，不跨并行组/
-  切片复用（其它 NPU 进程可能覆盖表；并发压力测试中跨切片复用会得到错误
-  输出）。FP32→FP16 转换通常在组外执行；当输出
+  多 band/tile 任务会进入并行组；融合 SiLU 时不再单独发 LUT loader 任务，
+  而是在每个参与核的第一个卷积任务体最前面写入整张 LUT（两表 1026 项，
+  先于卷积的 DPU 唤醒字），保证各核在执行 band 前完成装表；任务数少于
+  核数时只在实际承载卷积的核上写入。并行组每次都会重新装载 LUT，不跨
+  并行组/切片复用（其它 NPU 进程可能覆盖表；并发压力测试中跨切片复用会
+  得到错误输出）。FP32→FP16 转换通常在组外执行；当输出
   元素数达到 204800 且输出通道为 8 的倍数时，转换按 8 通道带拆成最多 3 个
   并行任务（N=16/32 等高分辨率层也可拆成 2–3 个任务），较小输出保持单
   任务串行。若卷积任务数为参与核数的整数倍（单空间 band 的通道 tile、
@@ -238,12 +239,13 @@ M tile、concat/split 的通道段可按 1/2/3 核并行。
   depthwise 为 `[C/32][tap][cchunk]`，C3 为 `[N/16][tap][nchunk][8]`。
 - bias 走 RDMA：`DPU 4040=0x20150`、`DPU_RDMA 501c=2`、`5020=bias_addr`，
   `5044` dense 为 `0x17850`、depthwise 为 `0x17856`。
-- 融合 SiLU 的任务顺序：LUT loader（1097 words）→ 各 band 的 conv 任务 →
-  一个 FP32→FP16 convert（69 words）。DPU/RDMA 的唤醒字 `4004`/`5004`
-  必须紧邻在任务体前部（顺序错误会挂起），`job_flags=1`（PC-only）对含
-  LUT 的 Program 是必须的。同一串行切片内连续的 SiLU 卷积只在首层发
-  loader，后续层复用 core0 已加载的 `kSiluLut`；一旦追加任何并行任务就清除
-  该状态，因此不会跨并行组/切片复用。
+- 融合 SiLU 的任务顺序：首层卷积任务体最前面写入整张 LUT（2×513 项）→
+  该 band 的卷积寄存器 → 一个 FP32→FP16 convert（69 words）。不再单独
+  发 1097-word 的 LUT loader 任务。DPU/RDMA 的唤醒字 `4004`/`5004`
+  必须紧邻在卷积寄存器之前（顺序错误会挂起），`job_flags=1`（PC-only）
+  对含 LUT 的 Program 是必须的。同一串行切片内连续的 SiLU 卷积只在首层
+  卷积任务里装表，后续层复用 core0 已加载的 `kSiluLut`；一旦追加任何并行
+  任务就清除该状态，因此不会跨并行组/切片复用。
 - 权重以流式方式读取：weight bank 需求按
   `min(3, ceil(weight_bytes/32768))` 预留，其余 bank 留给特征 band；
   band 规划与 CBUF 划分在同一算子的所有 task 间保持一致。

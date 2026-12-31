@@ -206,7 +206,7 @@ void build_conv_task(Program& program, const Conv2dJob& job,
                      bool depthwise, bool compact_c3, std::uint32_t hout,
                      std::uint32_t wout, std::uint32_t grains,
                      std::uint32_t entries, std::uint32_t cin_task,
-                     std::uint32_t cout_task) {
+                     std::uint32_t cout_task, bool load_lut) {
     const std::uint32_t taps = job.kernel * job.kernel;
     const std::uint32_t cin_pad = compact_c3 ? 8u : cin_task;
     const std::uint32_t cin_logical = compact_c3 ? 3u : cin_task;
@@ -235,7 +235,21 @@ void build_conv_task(Program& program, const Conv2dJob& job,
         ((cout_task + atom - 1u) / atom) * atom;
 
     std::vector<std::uint64_t> body;
-    body.reserve(has_bias ? 126u : 108u);
+    if (load_lut) {
+        // Fold the SiLU LUT loader into the first convolution task of each
+        // core instead of emitting a separate DPU loader task.  The LUT
+        // access writes precede the convolution's DPU wake word, so the
+        // table is in place before the EW/LUT stage reads it.
+        for (std::uint32_t table = 0; table < 2u; ++table) {
+            body.push_back(encode_register(kTargetDpu, 0x4100,
+                                           (2u | table) << 16));
+            for (std::uint32_t i = 0; i < 513u; ++i) {
+                body.push_back(encode_register(kTargetDpu, 0x4104,
+                                               kSiluLut[table][i]));
+            }
+        }
+    }
+    body.reserve(body.size() + (has_bias ? 126u : 108u));
     auto cna = [&](std::uint32_t reg, std::uint32_t value) {
         append_full_register(body, kTargetCna, reg, value);
     };
@@ -776,6 +790,11 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     };
     std::vector<ConvOutputRegion> conv_regions;
     bool fuse_convert = false;
+    bool can_parallel = false;
+    bool parallel_lut_prefix = false;
+    std::uint32_t lut_prefix_limit = 0;
+    bool serial_lut_pending = false;
+    std::uint32_t lut_conv_index = 0;
 
     auto emit_band_tasks = [&]() {
     for (std::size_t bi = 0; bi < plan.bands.size(); ++bi) {
@@ -849,10 +868,16 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
                 throw Error(ErrorCode::Unsupported,
                             "RK3588 convolution entry field overflows");
             }
+            const bool load_lut =
+                silu && ((can_parallel && parallel_lut_prefix &&
+                          lut_conv_index < lut_prefix_limit) ||
+                         (!can_parallel && serial_lut_pending &&
+                          lut_conv_index == 0u));
             build_conv_task(program, job, band, weight_banks, data_banks,
                             in_ptr, weight_ptr, out_ptr, bias_ptr, has_bias,
                             silu, depthwise, compact_c3, hout, wout, grains,
-                            entries, cin_task, cout_task);
+                            entries, cin_task, cout_task, load_lut);
+            ++lut_conv_index;
             if (fuse_convert) {
                 conv_regions.push_back(ConvOutputRegion{
                     tile.c0, cout_task, band.out_start, band.out_rows});
@@ -865,7 +890,6 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     const std::size_t task_count = plan.bands.size() * tiles.size();
     const bool can_begin_direct = ProgramAccess::can_begin_parallel(program);
     const bool can_parallel_direct = task_count >= 2 && can_begin_direct;
-    std::uint32_t lut_cores = 0;
     std::uint64_t lut_scratch = 0;
     std::uint32_t parallel_cores = 1u;
     if (task_count >= 2) {
@@ -917,48 +941,35 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
         append_feature_copy(program, intermediate, 0u, intermediate, 16u,
                             1u, 1u, 8u);
     }
-    bool can_parallel = can_parallel_direct;
+    can_parallel = can_parallel_direct;
     if (bridge_ppu) {
         can_parallel = ProgramAccess::can_begin_parallel(program);
     }
-    if (can_parallel && silu) {
-        const auto device_state = ProgramAccess::state(program).device;
-        lut_cores = std::max<std::uint32_t>(
-            1u, device_state->architecture->profile().cores);
-        // One distinct slot per core; the loader only touches a tiny dummy
-        // pixel area, so 256 bytes leaves generous alignment padding.  When
-        // conversion tasks need alignment fillers, reserve extra slots so
-        // their copies never overlap a core's loader scratch.
-        const std::uint32_t extra_slots =
-            (fuse_shape_ok && pad_tasks > 0u) ? pad_tasks : 0u;
-        lut_scratch = ProgramAccess::lut_scratch_address(
-            program, lut_cores + extra_slots, 256u);
+    if (can_parallel) {
+        if (silu) {
+            parallel_lut_prefix = true;
+            lut_prefix_limit =
+                std::min<std::uint32_t>(task_count, parallel_cores);
+        }
+    } else if (silu) {
+        serial_lut_pending = ProgramAccess::state(program).core0_lut !=
+                             static_cast<const void*>(kSiluLut);
+    }
+    if (can_parallel && silu && fuse_shape_ok && pad_tasks > 0u) {
+        lut_scratch =
+            ProgramAccess::lut_scratch_address(program, pad_tasks, 16u);
     }
     fuse_convert = fuse_shape_ok && can_parallel;
 
     if (can_parallel) {
         ParallelScope parallel_scope(program);
-        if (silu) {
-            // The parallel slice assigns tasks to cores round-robin. With all
-            // loaders at the front, every participating core executes its own
-            // loader before any convolution band assigned to that core.
-            for (std::uint32_t core = 0; core < lut_cores; ++core) {
-                append_lut_loader(program,
-                                  lut_scratch +
-                                      static_cast<std::uint64_t>(core) * 256u,
-                                  kSiluLut);
-            }
-        }
         emit_band_tasks();
         if (fuse_convert && pad_tasks > 0u) {
-            // Pads only touch a scratch slot beyond the LUT loader slots.
             const Buffer& scratch = ProgramAccess::state(program).lut_scratch;
-            const std::uint64_t pad_base =
-                static_cast<std::uint64_t>(lut_cores) * 256u;
             for (std::uint32_t pad = 0; pad < pad_tasks; ++pad) {
                 append_feature_copy(
-                    program, scratch, pad_base + pad * 16u, scratch,
-                    pad_base + pad * 16u, 1u, 1u, 8u);
+                    program, scratch, pad * 16u, scratch,
+                    pad * 16u, 1u, 1u, 8u);
             }
         }
         if (fuse_convert) {
@@ -985,12 +996,11 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
             }
         }
     } else {
-        if (silu &&
-            ProgramAccess::state(program).core0_lut !=
-                static_cast<const void*>(kSiluLut)) {
-            append_lut_loader(program, intermediate_addr, kSiluLut);
-        }
         emit_band_tasks();
+        if (serial_lut_pending) {
+            ProgramAccess::state(program).core0_lut =
+                static_cast<const void*>(kSiluLut);
+        }
     }
 
     if (silu && !fuse_convert) {
