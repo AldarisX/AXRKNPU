@@ -128,6 +128,20 @@ public:
     // work by a synchronous submission barrier, so results stay ordered.
     void set_core_limit(uint32_t cores);
 
+    // Group several mutually independent task lanes into one submission
+    // schedule. Call begin_parallel_batch(), then for every lane call
+    // begin_batch_lane() ... end_batch_lane(); end_parallel_batch() closes
+    // the batch. All lanes must emit the same sequence of scheduling slices
+    // (the same task structure); corresponding slices are merged into one
+    // slice and their per-core task chains concatenated. This removes the
+    // barrier between independent lanes while keeping the original per-core
+    // ordering inside each lane. A batch whose lanes have different slice
+    // structure is executed with the normal per-lane barriers.
+    void begin_parallel_batch();
+    void begin_batch_lane();
+    void end_batch_lane();
+    void end_parallel_batch();
+
     // Feature operators. Shapes are inferred from the tensors; unsupported
     // geometry is rejected by the backend before any task is emitted.
     void conv2d(const Tensor& input, const Buffer& native_weight,

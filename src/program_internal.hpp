@@ -31,6 +31,17 @@ struct RawTask {
     bool reset_after_submit = false;
 };
 
+struct TaskBatchLane {
+    std::size_t begin = 0;
+    std::size_t end = 0;
+};
+
+struct TaskBatch {
+    std::size_t begin = 0;
+    std::size_t end = 0;
+    std::vector<TaskBatchLane> lanes;
+};
+
 struct ProgramState {
     std::shared_ptr<DeviceState> device;
     std::vector<RawTask> tasks;
@@ -66,6 +77,15 @@ struct ProgramState {
     // Small retained scratch area used as the DPU/RDMA dummy destination by
     // the per-core LUT loader tasks of parallel convolutions.
     Buffer lut_scratch;
+
+    // Completed parallel batches in append order. Each batch covers a
+    // contiguous task range made of independent lanes; submit() merges the
+    // corresponding slices of all lanes into one slice.
+    std::vector<TaskBatch> batches;
+    bool batch_open = false;
+    bool lane_open = false;
+    std::size_t open_lane_begin = 0;
+    TaskBatch open_batch;
 };
 
 struct ProgramAccess {

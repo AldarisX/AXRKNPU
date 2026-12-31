@@ -22,6 +22,8 @@ namespace rknpu {
 namespace {
 
 using detail::ProgramState;
+using detail::TaskBatch;
+using detail::TaskBatchLane;
 using detail::RawTask;
 
 constexpr std::size_t kPcTailWords = 4;
@@ -119,7 +121,94 @@ void Program::clear() {
         state_->tasks.clear();
         state_->retained.clear();
         state_->core0_lut = nullptr;
+        state_->batches.clear();
+        state_->batch_open = false;
+        state_->lane_open = false;
+        state_->open_batch = TaskBatch{};
         state_->generation++;
+    }
+}
+
+void Program::begin_parallel_batch() {
+    if (!state_) {
+        throw Error(ErrorCode::InvalidState, "program is not valid");
+    }
+    ProgramState& st = *state_;
+    if (st.batch_open) {
+        throw Error(ErrorCode::InvalidState,
+                    "a parallel batch is already open");
+    }
+    if (st.active_parallel_group != 0) {
+        throw Error(ErrorCode::InvalidState,
+                    "a parallel batch cannot start inside a parallel group");
+    }
+    st.batch_open = true;
+    st.lane_open = false;
+    st.open_batch = TaskBatch{};
+    st.open_batch.begin = st.tasks.size();
+}
+
+void Program::begin_batch_lane() {
+    if (!state_) {
+        throw Error(ErrorCode::InvalidState, "program is not valid");
+    }
+    ProgramState& st = *state_;
+    if (!st.batch_open) {
+        throw Error(ErrorCode::InvalidState,
+                    "begin_batch_lane requires an open parallel batch");
+    }
+    if (st.lane_open) {
+        throw Error(ErrorCode::InvalidState,
+                    "a batch lane is already open");
+    }
+    if (st.active_parallel_group != 0) {
+        throw Error(ErrorCode::InvalidState,
+                    "a batch lane cannot start inside a parallel group");
+    }
+    st.lane_open = true;
+    st.open_lane_begin = st.tasks.size();
+}
+
+void Program::end_batch_lane() {
+    if (!state_) {
+        throw Error(ErrorCode::InvalidState, "program is not valid");
+    }
+    ProgramState& st = *state_;
+    if (!st.lane_open) {
+        throw Error(ErrorCode::InvalidState, "no batch lane is open");
+    }
+    if (st.active_parallel_group != 0) {
+        throw Error(ErrorCode::InvalidState,
+                    "a batch lane cannot end inside a parallel group");
+    }
+    st.open_batch.lanes.push_back(
+        TaskBatchLane{st.open_lane_begin, st.tasks.size()});
+    st.lane_open = false;
+}
+
+void Program::end_parallel_batch() {
+    if (!state_) {
+        throw Error(ErrorCode::InvalidState, "program is not valid");
+    }
+    ProgramState& st = *state_;
+    if (!st.batch_open) {
+        throw Error(ErrorCode::InvalidState,
+                    "end_parallel_batch without an open batch");
+    }
+    if (st.lane_open) {
+        throw Error(ErrorCode::InvalidState,
+                    "end_parallel_batch while a lane is still open");
+    }
+    st.batch_open = false;
+    TaskBatch batch = std::move(st.open_batch);
+    st.open_batch = TaskBatch{};
+    batch.end = st.tasks.size();
+    bool usable = batch.lanes.size() >= 2u;
+    for (const TaskBatchLane& lane : batch.lanes) {
+        if (lane.end <= lane.begin) usable = false;
+    }
+    if (usable) {
+        st.batches.push_back(std::move(batch));
     }
 }
 
@@ -139,6 +228,10 @@ void Program::submit() {
     }
     if (state_->tasks.empty()) {
         throw Error(ErrorCode::InvalidState, "cannot submit an empty program");
+    }
+    if (state_->batch_open || state_->lane_open) {
+        throw Error(ErrorCode::InvalidState,
+                    "cannot submit while a parallel batch is open");
     }
 
     const auto& device = state_->device;
@@ -197,42 +290,150 @@ void Program::submit() {
             const auto it = group_sizes.find(group);
             return it != group_sizes.end() && it->second >= 2u;
         };
-        std::size_t i = 0;
-        while (i < task_count) {
-            if (!is_parallel(i)) {
-                std::size_t j = i;
-                while (j < task_count && !is_parallel(j)) ++j;
-                JobSlice slice;
-                for (std::size_t k = i; k < j; ++k) slice.order.push_back(k);
-                slice.ranges.push_back(
-                    CoreRange{0, static_cast<std::uint32_t>(j - i)});
-                slice.core_mask = profile.default_core_mask;
-                slices.push_back(std::move(slice));
-                i = j;
-                continue;
-            }
-            const std::uint32_t group = state_->tasks[i].parallel_group;
-            std::size_t j = i;
-            while (j < task_count &&
-                   state_->tasks[j].parallel_group == group) {
-                ++j;
-            }
-            const std::size_t count = j - i;
-            const std::uint32_t cores = static_cast<std::uint32_t>(
-                std::min<std::size_t>(max_cores, count));
-            JobSlice slice;
-            slice.order.resize(count);
-            std::uint32_t position = 0;
-            for (std::uint32_t core = 0; core < cores; ++core) {
-                const std::uint32_t begin = position;
-                for (std::size_t t = core; t < count; t += cores) {
-                    slice.order[position++] = i + t;
+        auto build_range_slices = [&](std::size_t begin,
+                                      std::size_t end) {
+            std::vector<JobSlice> result;
+            std::size_t i = begin;
+            while (i < end) {
+                if (!is_parallel(i)) {
+                    std::size_t j = i;
+                    while (j < end && !is_parallel(j)) ++j;
+                    JobSlice slice;
+                    for (std::size_t k = i; k < j; ++k) slice.order.push_back(k);
+                    slice.ranges.push_back(
+                        CoreRange{0, static_cast<std::uint32_t>(j - i)});
+                    slice.core_mask = profile.default_core_mask;
+                    result.push_back(std::move(slice));
+                    i = j;
+                    continue;
                 }
-                slice.ranges.push_back(CoreRange{begin, position - begin});
+                const std::uint32_t group =
+                    state_->tasks[i].parallel_group;
+                std::size_t j = i;
+                while (j < end &&
+                       state_->tasks[j].parallel_group == group) {
+                    ++j;
+                }
+                const std::size_t count = j - i;
+                const std::uint32_t cores = static_cast<std::uint32_t>(
+                    std::min<std::size_t>(max_cores, count));
+                JobSlice slice;
+                slice.order.resize(count);
+                std::uint32_t position = 0;
+                for (std::uint32_t core = 0; core < cores; ++core) {
+                    const std::uint32_t range_begin = position;
+                    for (std::size_t t = core; t < count; t += cores) {
+                        slice.order[position++] = i + t;
+                    }
+                    slice.ranges.push_back(
+                        CoreRange{range_begin, position - range_begin});
+                }
+                slice.core_mask = (std::uint32_t{1} << cores) - 1u;
+                result.push_back(std::move(slice));
+                i = j;
             }
-            slice.core_mask = (std::uint32_t{1} << cores) - 1u;
-            slices.push_back(std::move(slice));
-            i = j;
+            return result;
+        };
+
+        // Merge the corresponding slices of independent lanes in one parallel
+        // batch. Each core runs the first lane's chain for that slice, then
+        // the second lane's chain, and so on; a single barrier ends the merged
+        // slice. Lanes are only merged when their slice structure matches.
+        auto append_batch = [&](const TaskBatch& batch) {
+            std::vector<std::vector<JobSlice>> lanes;
+            lanes.reserve(batch.lanes.size());
+            for (const TaskBatchLane& lane : batch.lanes) {
+                if (lane.end <= lane.begin) return false;
+                lanes.push_back(build_range_slices(lane.begin, lane.end));
+                if (lanes.back().empty()) return false;
+            }
+            const std::size_t slice_count = lanes[0].size();
+            bool mergeable = lanes.size() >= 2u;
+            for (const auto& lane_slices : lanes) {
+                if (lane_slices.size() != slice_count) mergeable = false;
+            }
+            for (std::size_t k = 0; mergeable && k < slice_count; ++k) {
+                const JobSlice& first = lanes[0][k];
+                for (const auto& lane_slices : lanes) {
+                    const JobSlice& other = lane_slices[k];
+                    std::size_t range_total = 0;
+                    for (const CoreRange& range : other.ranges)
+                        range_total += range.count;
+                    if (other.ranges.size() != first.ranges.size() ||
+                        other.core_mask != first.core_mask ||
+                        other.order.size() != range_total) {
+                        mergeable = false;
+                        break;
+                    }
+                }
+                // A PPU task at the end of a lane's slice needs the driver
+                // cleanup reset; keep such lanes unmerged so every required
+                // reset still follows its slice.
+                for (const auto& lane_slices : lanes) {
+                    if (state_->tasks[lane_slices[k].order.back()]
+                            .reset_after_submit) {
+                        mergeable = false;
+                        break;
+                    }
+                }
+            }
+            if (mergeable) {
+                for (std::size_t k = 0; k < slice_count; ++k) {
+                    const std::size_t cores = lanes[0][k].ranges.size();
+                    JobSlice merged;
+                    merged.core_mask = lanes[0][k].core_mask;
+                    std::size_t total = 0;
+                    for (const auto& lane_slices : lanes)
+                        total += lane_slices[k].order.size();
+                    merged.order.reserve(total);
+                    for (std::size_t core = 0; core < cores; ++core) {
+                        const std::uint32_t merged_begin =
+                            static_cast<std::uint32_t>(merged.order.size());
+                        for (const auto& lane_slices : lanes) {
+                            const JobSlice& lane_slice = lane_slices[k];
+                            const CoreRange& range = lane_slice.ranges[core];
+                            for (std::uint32_t q = 0; q < range.count; ++q) {
+                                merged.order.push_back(
+                                    lane_slice.order[range.start + q]);
+                            }
+                        }
+                        merged.ranges.push_back(CoreRange{
+                            merged_begin,
+                            static_cast<std::uint32_t>(
+                                merged.order.size() - merged_begin)});
+                    }
+                    slices.push_back(std::move(merged));
+                }
+            } else {
+                auto fallback = build_range_slices(batch.begin, batch.end);
+                for (JobSlice& slice : fallback) {
+                    slices.push_back(std::move(slice));
+                }
+            }
+            return true;
+        };
+
+        std::size_t pos = 0;
+        std::size_t batch_index = 0;
+        while (pos < task_count) {
+            if (batch_index < state_->batches.size() &&
+                state_->batches[batch_index].begin == pos) {
+                const TaskBatch& batch = state_->batches[batch_index++];
+                if (append_batch(batch)) {
+                    pos = batch.end;
+                    continue;
+                }
+            }
+            std::size_t limit =
+                batch_index < state_->batches.size()
+                    ? state_->batches[batch_index].begin
+                    : task_count;
+            if (limit <= pos) limit = task_count;
+            auto range_slices = build_range_slices(pos, limit);
+            for (JobSlice& slice : range_slices) {
+                slices.push_back(std::move(slice));
+            }
+            pos = limit;
         }
     }
 
