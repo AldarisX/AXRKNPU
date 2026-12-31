@@ -154,14 +154,16 @@
   向量；找不到有效二维分解或核数不足时回退到中心列 5×5 的一维链（H=400 为
   4 级）。Exp2 LUT 由抓取的 Q15 Exp 表按节点平方生成 `exp(2*u)`（与 RK3566
   exp2_lut 逐项误差至多 1 个 Q15 值），直接得到 `exp(scale*(x-max))`，删除
-  原先的全张量平方 Mul。`C=400,H=400,scale=0.176777` 三核路径最大误差约
+  原先的全张量平方 Mul。`scale/2` 因子折入 Exp2 LUT 的 BN 索引乘数
+  （`DPU 0x4068` 高 16 位，默认 `fp16(2596)`；改为 `fp16(2596*scale/2)`，由
+  `ActivationJob::lut_bn_mul` 传入），因此不再产生 `scale/2` 全张量 Mul 阶段；
+  该乘数不是正有限 FP16 时回退到原 Mul。`C=400,H=400,scale=0.176777` 三核路径最大误差约
   1.4e-5（scale=2 约 9.8e-5），2 核/串行回退约 1.1e-4；
-  H=4/8/12/20 也通过。`scale/2` 舍入为 1.0 时跳过全量 Mul（YOLO q_scaled
-  路径）。C>=96 且 H>=16 时，广播 Add/Mul、Exp2 和 Div 等全量阶段把通道拆成
+  H=4/8/12/20 也通过。C>=96 且 H>=16 时，广播 Add/Mul、Exp2 和 Div 等全量阶段把通道拆成
   最多 3 个 C2=8 对齐的带，逐阶段放入并行组；Exp2 的 loader 仍排在所有激活
   任务之前。在有效的三核融合路径上，整个 head 合并为一个并行组：每核按通道
   带依次执行 PPU max 链（按“阶段优先、通道带次之”排列）、负 max、shift
-  Add、可选 scale Mul、LUT loader、Exp2 activation、行求和 depthwise 各级、
+  Add、LUT loader、Exp2 activation、行求和 depthwise 各级、
   row gather 和 Div，各阶段之间不插入组屏障；切片末尾是 DPU Div，因此不触发
   PPU 复位。核数不足或带内会拆任务时，行 max 与 Exp2 仍使用原有的串行/独立
   并行组路径，行求和回退为整 C 串行，Div 仍按通道带并行。原 3×3（6 stage）

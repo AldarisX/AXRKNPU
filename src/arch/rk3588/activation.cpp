@@ -66,7 +66,8 @@ RawTask base_task(std::vector<std::uint64_t> body, std::uint32_t mask) {
 std::vector<std::uint64_t> build_sigmoid_body(std::uint64_t input,
                                               std::uint64_t output,
                                               std::uint32_t h, std::uint32_t w,
-                                              std::uint32_t c) {
+                                              std::uint32_t c,
+                                              std::uint16_t bn_mul = 0x6912u) {
     const std::uint32_t plane_stride = h * w * 16u;
     std::vector<std::uint64_t> body;
     body.reserve(69);
@@ -97,7 +98,7 @@ std::vector<std::uint64_t> build_sigmoid_body(std::uint64_t input,
     d(0x405c, ((h - 1u) << 16) | (w - 1u));
     d(0x4060, 0x20040u);
     d(0x4064, 0x80000000u);
-    d(0x4068, 0x69120000u);
+    d(0x4068, static_cast<std::uint32_t>(bn_mul) << 16);
     d(0x406c, 0u);
     d(0x4070, 0x300u);
     d(0x4074, 0u);
@@ -334,7 +335,9 @@ void append_activation_impl(Program& program, const ActivationJob& job,
     ProgramAccess::append(
         program,
         base_task(build_sigmoid_body(addresses.input, addresses.output, job.h,
-                                     job.w, job.c),
+                                     job.w, job.c,
+                                     job.lut_bn_mul != 0u ? job.lut_bn_mul
+                                                          : 0x6912u),
                   0x18u));
 }
 

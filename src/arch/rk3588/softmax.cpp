@@ -177,6 +177,10 @@ MaxPlan choose_max_plan(std::uint32_t h) {
 // stages instead of 6).  Padding rows are zero (neutral for the sum) and the
 // real data eventually collapses into row 0 of a 4-row Feature.
 constexpr std::uint32_t kSumKernel = 5u;
+// The captured Exp LUT maps index = input * fp16(2596).  Scaling this BN
+// multiplier scales the LUT input, so Softmax folds its scale/2 factor into
+// the Exp2 task instead of running a full-tensor broadcast Mul.
+constexpr float kExpLutIndexScale = 2596.0f;
 
 std::vector<ReductionStage> make_stages(std::uint32_t h) {
     std::vector<ReductionStage> stages;
@@ -429,7 +433,11 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
     Buffer shifted;
     Buffer shifted_half;
     const std::uint16_t half = arch::f32_to_f16(job.scale * 0.5f);
-    const bool scale_half = half != 0x3c00u;
+    const std::uint16_t exp_bn_bits =
+        arch::f32_to_f16(kExpLutIndexScale * (job.scale * 0.5f));
+    const std::uint16_t exp_bn_exp = exp_bn_bits & 0x7c00u;
+    const bool use_lut_bn = exp_bn_exp != 0u && exp_bn_exp != 0x7c00u;
+    const bool scale_half = !use_lut_bn && half != 0x3c00u;
     std::unique_ptr<ParallelScope> shared_scope;
     if (fused_max) {
         shared_scope = std::make_unique<ParallelScope>(program);
@@ -759,6 +767,7 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
             activation.w = 1;
             activation.c = channel_bands[i].ct;
             activation.op = ActivationOp::Exp;
+            activation.lut_bn_mul = use_lut_bn ? exp_bn_bits : 0u;
             append_activation_task(program, activation);
         }
     } else {
@@ -772,6 +781,7 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
         activation.w = 1;
         activation.c = c;
         activation.op = ActivationOp::Exp;
+        activation.lut_bn_mul = use_lut_bn ? exp_bn_bits : 0u;
         append_activation_task(program, activation);
     }
 

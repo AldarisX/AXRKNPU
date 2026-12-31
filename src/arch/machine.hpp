@@ -248,6 +248,10 @@ struct ActivationJob {
     uint32_t w = 0;
     uint32_t c = 0;
     ActivationOp op = ActivationOp::Sigmoid;
+    // Optional LUT index multiplier (FP16 bits) replacing the default
+    // fp16(2596) mapping; 0 keeps the default.  RK3588 uses it to fold a
+    // scalar input scale into the Exp2 LUT instead of a broadcast Mul.
+    uint16_t lut_bn_mul = 0;
 };
 
 struct MachineProfile {
