@@ -250,6 +250,7 @@ int main() {
         ok = run_bpack(device, "n400k32", 400, 32) && ok;
         ok = run_bpack(device, "n64k400", 64, 400) && ok;
         ok = run_bpack(device, "n400k32_zeroed", 400, 32, true) && ok;
+        ok = run_bpack(device, "n400k416_zeroed", 400, 416, true) && ok;
         ok = run_bpack(device, "n64k400_zeroed", 64, 400, true) && ok;
         ok = run_bpack_from_feature(device, "n400k32_direct", 400, 32) && ok;
         ok = run_transpose(device, "c16t64", 16, 64) && ok;

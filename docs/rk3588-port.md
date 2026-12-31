@@ -188,9 +188,14 @@
   transpose_feature 走 F2N→B 打包→native-A identity MatMul 快路径；其内部
   F2N 把 normal 行步长补齐到 32 的倍数（多出的列保持零），内部 B 打包直接按
   补齐后的 K 打包，因此只剩完整 16×32 块，不再产生逐行 K 尾小拷贝。
-  B 打包按 16×32 块用 line notch 批量搬运（K 尾块逐行写有效前缀并清零块）；
-  当只有一个 32 元素 K 组（K=32）时 native 布局与普通 `[N][32]` 行主序一致，
-  有效行改用最多两条连续 DPU 拷贝搬运。`Program::pack_matmul_b_transposed`
+  B 打包按 16×32 块用 line notch 搬运（K 尾块逐行写有效前缀并清零块）；完整
+  16 行 N 组在同一 32 元素 K 组下由一条 DPU-only task 批量写入（源行用 line
+  notch 跨行读取，输出 8 通道 surface 按 `kgroups*1024` 字节步进，即
+  `SURFACE_ADD=DST_SURF_STRIDE=kgroups*1024`），因此 N=400,K=416 的 probs
+  transpose B 打包由每 head 325 条任务降为 13 条；只覆盖完整行组，尾部不足
+  16 行的 N 组仍用单块任务。当只有一个 32 元素 K 组（K=32）时 native 布局
+  与普通 `[N][32]` 行主序一致，有效行改用最多两条连续 DPU 拷贝搬运。
+  `Program::pack_matmul_b_transposed`
   新增可选参数 `destination_zero_filled`：调用方保证目标缓冲区补零区域已为
   零（例如设备新分配缓冲）时跳过补零任务；`feature_transpose` 的内部打包
   使用该路径。目标已清零时不再有补零前缀，元素数≥20000 的打包（如
@@ -353,9 +358,9 @@ ctest --test-dir build --output-on-failure
 - `rk3588_layout_transforms`：通过，F2N/N2F 在 C=32/64/400、T=400 上
   0 mismatch（单任务 `[0,1,3,2]` DPU 转置）；c8t1、c8t1024 覆盖单任务尺寸
   边界，c8t1025/c8t2048/c8t4096 覆盖 T>1024 的 per-token 回退，c4096t400
-  覆盖 H=C/8=512，c64t1 覆盖 N2F 小 T；B 打包 `N=400,K=32` 与 `N=64,K=400`
-  （含声明目标已清零的
-  变体）与 host 打包逐 word 一致；transpose `C=16,T=64`、`C=64,T=400` 与
+  覆盖 H=C/8=512，c64t1 覆盖 N2F 小 T；B 打包 `N=400,K=32`、`N=64,K=400`
+  （含声明目标已清零的变体）与 `N=400,K=416` 的完整 N 组批量路径与 host
+  打包逐 word 一致；transpose `C=16,T=64`、`C=64,T=400` 与
   `C=400,T=400` 均 0 mismatch。`C=400,T=400` 覆盖内部 normal 行步长补齐到
   32 后的单任务 padded F2N 与完整块 B 打包，`C=16,T=64` 覆盖 `C` 补齐到 32 的边界，`C=64,T=400`
   覆盖 `t=t=400` 大 B 打包的零填充跳过与数据拷贝并行路径；`N=400,K=32`

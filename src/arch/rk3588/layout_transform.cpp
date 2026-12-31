@@ -573,6 +573,32 @@ void encode_matmul_b_pack(Program& program, const MatMulBPackJob& job) {
             }
             return;
         }
+        // Full 16-row N groups for one 32-element K group are contiguous in
+        // the normal source and separated by kgroups blocks in native B.
+        // One DPU-only task writes all of them: the 8-channel output
+        // surfaces step by kgroups*1024 bytes (SURFACE_ADD, size_e=0).
+        const std::uint32_t full_groups = n / 16u;
+        const std::uint32_t group_stride = kgroups * 1024u;
+        if (full_groups != 0u) {
+            const std::uint32_t line_notch = (src_row_pixels - 4u) << 19;
+            for (std::uint32_t kg = 0; kg < kgroups; ++kg) {
+                const std::uint32_t k_start = kg * 32u;
+                const std::uint32_t kvalid =
+                    k_start >= k ? 0u : std::min(32u, k - k_start);
+                if (kvalid != 32u) continue;
+                const std::uint64_t src_base =
+                    sbase + static_cast<std::uint64_t>(k_start) * 2u;
+                const std::uint64_t dst_base =
+                    dbase + static_cast<std::uint64_t>(kg) * 1024u;
+                RawTask task = make_transfer_task(
+                    static_cast<std::uint32_t>(src_base),
+                    static_cast<std::uint32_t>(dst_base),
+                    4u, full_groups * 16u, 8u, line_notch, 0u,
+                    4u, 16u, full_groups * 8u,
+                    group_stride, 0u, group_stride);
+                ProgramAccess::append(program, std::move(task));
+            }
+        }
         for (std::uint32_t ng = 0; ng < ngroups; ++ng) {
             for (std::uint32_t kg = 0; kg < kgroups; ++kg) {
                 const std::uint64_t dst_block =
@@ -585,6 +611,7 @@ void encode_matmul_b_pack(Program& program, const MatMulBPackJob& job) {
                     k_start >= k ? 0u : std::min(32u, k - k_start);
                 if (valid_rows == 0u || kvalid == 0u) continue;
                 if (kvalid == 32u) {
+                    if (ng < full_groups) continue;
                     const std::uint32_t line_notch =
                         (src_row_pixels - 4u) << 19;
                     const std::uint64_t src_base =
