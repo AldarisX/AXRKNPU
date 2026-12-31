@@ -584,8 +584,30 @@ bool Device::supports_scaled_silu() const {
     return architecture_of_device(state_).supports_scaled_silu();
 }
 
+bool Device::supports_silu_direct_offset() const {
+    return architecture_of_device(state_).supports_silu_direct_offset();
+}
+
 bool Device::supports_conv2d_add() const {
     return architecture_of_device(state_).supports_conv2d_add();
+}
+
+bool Device::conv2d_requires_channel_tiling(
+    uint32_t h, uint32_t w, uint32_t cin, uint32_t cout, uint32_t kernel,
+    uint32_t stride, uint32_t pad_top, uint32_t pad_left,
+    bool depthwise) const {
+    arch::Conv2dJob job;
+    job.h = h;
+    job.w = w;
+    job.cin = cin;
+    job.cout = cout;
+    job.kernel = kernel;
+    job.stride = stride;
+    job.pad_top = job.pad_bottom = pad_top;
+    job.pad_left = job.pad_right = pad_left;
+    job.depthwise = depthwise;
+    job.input_layout = FeatureLayout::Aligned;
+    return architecture_of_device(state_).conv2d_channel_plan(job).required;
 }
 
 bool Device::matmul_b_as_conv_weight_supported(uint32_t k, uint32_t n) const {

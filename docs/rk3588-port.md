@@ -124,6 +124,29 @@
   不超过输入特征字节数一半，则搜索下一个 3 的倍数 band 数（最多 18 band）
   并采用恰好该数量的规划，以平衡三核任务数（例如 5→6、7→9、13→15）。
   搜索不到恰好目标 band 数时保持原规划不变。
+- RK3588 direct-offset SiLU（host-weight 卷积 API，实机验证）：对满足
+  `silu=true`、无 residual、非 scaled 且 `conv2d_channel_plan` 不要求输入
+  通道分块的卷积，`Conv2dAttrs::silu_direct_offset` 让卷积任务直接写 FP16
+  `SiLU(x)+kSiluDirectOutputOffset`（当前 0.3125），不分配 FP32 中间缓冲，
+  也不追加 FP32→FP16 转换任务。host API 在 bias 上加内部平移 100；编码器
+  使用 `kSiluDirectLut`（LO 表存 `(SiLU+0.3125)*1024`，LE 表存 0.3125，
+  `BN_MUL=1024`、`BN_ALU=-(100-8)*1024`、`OUT_CVT scale=1/MINUS_EXP=10`、
+  LO 溢出斜率 1.0，输出范围约 ±64）。这样同时避开 LUT 在输入 0 的 LE/LO
+  mux 故障和受符号输出在输出接近 0 时的固定尖峰：直接写有符号 SiLU 时，
+  板端在输出接近 0 会出现固定 2^17 的尖峰，仅平移输入或仅给 OUT_CVT 加
+  负 offset 都不能消除。dense direct 用 `DATA_FORMAT=0x48000005`（FP16 输出、
+  FP32 处理）、`BS_OW_CFG=0x126`、surfaces=2；depthwise direct 必须用
+  `DATA_FORMAT=0x48000002`（FP16 处理）配 `BS_OW_CFG=0x36e`、surfaces=4，
+  因为 FP32 处理配 `0x36e` 时最后一个 32 通道 atom 的后 16 通道会漏写
+  （C=64/256 实测）。消费者以 `Conv2dAttrs::input_offset=0.3125` 让 CNA 的
+  `PAD_CON1`（0x1184）以该 FP16 值填充空间 padding（两个 16-bit lane 都写），
+  并从自身 bias 减 `0.3125*sum(输入权重)`，使常数偏移补偿在边界也精确。
+  yolo.cpp 只对“唯一消费者为卷积”的 SiLU 卷积启用，跳过 compact C3、量化、
+  输入通道分块、fused add；yolo11n 启用 30 个 producer（24 dense + 6
+  depthwise）。`YOLO_RKNPU_DIRECT_SILU=0` 可整体关闭。代价是零点附近 FP16
+  量化分辨率约 2^-12：7 模型 CPU 对比总体 rms 由 0.02715 增至 0.03085，
+  max diff 由 1.796 增至 1.847（yolo11n 0.327→0.368，yolo26n 0.805→1.275）；
+  只对 Detect 段启用 direct 时总体 rms 0.02634、max diff 1.796，与基线一致。
 - RK3588 MaxPool（PPU）与最近邻 2× Upsample（DPU unpooling）（实机验证）：
   MaxPool 支持带 padding 的 k3/k5 等形状，W=20 的 5×5 s1 p2 会拆成两个
   strip 并带 notch；Upsample 支持 `[C][H][W]` 的多通道形状。Upsample 按
@@ -131,7 +154,8 @@
   进入同一个并行组分配到多核。
 - RK3588 Sigmoid/SiLU/ReLU（实机验证）：Sigmoid 使用 LUT loader + DPU
   LUT 任务；SiLU 由 Sigmoid + 逐元素 Mul 组合，或卷积融合路径中的
-  LUT loader + FP32 中间缓冲 + FP32→FP16 convert。Exp 使用同一 LUT
+  LUT loader + FP32 中间缓冲 + FP32→FP16 convert（host-weight 卷积也可用
+  上文的 direct-offset SiLU）。Exp 使用同一 LUT
   loader/DPU 任务和 Q15 Exp 表，供 Softmax 使用。独立的 Sigmoid/Exp
   激活在元素数 ≥204800、`C%8==0`、可用核数 ≥2 且不在已有并行组内时，
   按 8 通道带拆成最多 3 个任务，所有参与核的 LUT loader 排在组最前面，
@@ -246,6 +270,13 @@ M tile、concat/split 的通道段可按 1/2/3 核并行。
   对含 LUT 的 Program 是必须的。同一串行切片内连续的 SiLU 卷积只在首层
   卷积任务里装表，后续层复用 core0 已加载的 `kSiluLut`；一旦追加任何并行
   任务就清除该状态，因此不会跨并行组/切片复用。
+- direct-offset SiLU：任务体前部写 `kSiluDirectLut`（同 LUT loader 的 1026
+  项写入）；dense direct 用 `DATA_FORMAT=0x48000005`（FP16 out/FP32 proc）、
+  `BS_OW_CFG=0x126`、surfaces=2，depthwise direct 用
+  `DATA_FORMAT=0x48000002`（FP16 proc）、`BS_OW_CFG=0x36e`、surfaces=4；
+  后者若用 FP32 proc + `0x36e` 会漏写最后一个 atom 的后 16 通道。消费者
+  `input_offset` 通过 `CNA PAD_CON1`（0x1184）写入 FP16 偏移，放在 CNA
+  配置末尾；LO 表/`BN_ALU` 的平移量必须与 host API 的 bias 平移一致。
 - 权重以流式方式读取：weight bank 需求按
   `min(3, ceil(weight_bytes/32768))` 预留，其余 bank 留给特征 band；
   band 规划与 CBUF 划分在同一算子的所有 task 间保持一致。
@@ -358,6 +389,17 @@ ctest --test-dir build --output-on-failure
   64×64×64→64 k3s1p1 SiLU 卷积在
   1 核与 3 核下逐元素差为 0，以及 MaxPool(PPU)→多 band 卷积的串行/并行
   边界无差异。`tests/test_architecture` 同时验证两端的通道分块计划与尺寸查询。
+  本轮新增 direct-offset SiLU 用例：`raw_direct_offset_silu`（偏置扫描
+  `[-80,30]`）、`raw_direct_offset_conv`、`raw_direct_offset_c256`、
+  `raw_direct_offset_dw`、`raw_direct_c64n64h80`、`raw_direct_c128n128h40`、
+  `raw_direct_s2`、`raw_direct_c80`、`raw_direct_c256k1`、`raw_direct_dw64`、
+  `raw_direct_dw256`、`raw_dw256_nosilu`、`raw_dw64_nosilu`，以及
+  `raw_direct_offset_chain`、`raw_direct_offset_chain3`、
+  `raw_direct_offset_chain_mixed`、`raw_direct_offset_cv3`、
+  `raw_direct_offset_cv32pair`、`raw_direct_offset_dwchain`、
+  `raw_direct_offset_dwdirect` 等两层至四层补偿链；覆盖 padding、
+  input_offset、depthwise、256→256 通道 tile，全部 0 mismatch（最大误差约
+  0.003）。全量 `ctest` 37/37，约 77 s。
 - `rk3588_pool_upsample`：通过，MaxPool（8×8×32 k5s1p2、20×20×64 k5s1p2、
   12×12×32 k3s1p1）与 Upsample（4×4×32、6×8×16、20×20×64）均 0 mismatch；
   `20x20x64` 覆盖 Upsample 通道组并行路径。

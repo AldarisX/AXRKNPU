@@ -194,6 +194,7 @@ void encode_conv_public(Program& program, const Tensor& input,
     job.input_layout = FeatureLayout::Aligned;
     job.silu_scaled = attrs.silu_scaled;
     job.silu_scaled_keep = attrs.silu_scaled_keep;
+    job.input_offset = attrs.input_offset;
     if (attrs.silu_scaled_keep && !attrs.silu_scaled) {
         throw Error(ErrorCode::InvalidArgument,
                     "silu_scaled_keep requires silu_scaled=true");
@@ -212,6 +213,10 @@ void encode_conv_public(Program& program, const Tensor& input,
             throw Error(ErrorCode::Unsupported,
                         "scaled SiLU convolution requires N%16==0 and N/H/W <= 8192");
         }
+    }
+    if (attrs.silu_direct_offset) {
+        throw Error(ErrorCode::Unsupported,
+                    "direct-offset SiLU requires the host-weight conv2d API");
     }
     if (residual != nullptr) {
         if (attrs.depthwise) {
@@ -822,6 +827,46 @@ void encode_conv_host_public(Program& program, const Tensor& input,
                         "conv residual must have the same shape as the output");
         }
     }
+    const bool direct_silu = attrs.silu_direct_offset;
+    if (direct_silu) {
+        if (!attrs.silu) {
+            throw Error(ErrorCode::InvalidArgument,
+                        "direct-offset SiLU requires silu=true");
+        }
+        if (!arch.supports_silu_direct_offset()) {
+            throw Error(ErrorCode::Unsupported,
+                        "direct-offset SiLU is not supported by this SoC");
+        }
+        if (attrs.silu_scaled || attrs.silu_scaled_keep) {
+            throw Error(ErrorCode::Unsupported,
+                        "direct-offset SiLU cannot be combined with scaled SiLU");
+        }
+        if (residual != nullptr) {
+            throw Error(ErrorCode::Unsupported,
+                        "direct-offset SiLU does not support residual Add");
+        }
+    }
+    arch::Conv2dJob plan_job;
+    plan_job.h = dims.in.h;
+    plan_job.w = dims.in.w;
+    plan_job.cin = c;
+    plan_job.cout = n;
+    plan_job.kernel = k;
+    plan_job.stride = attrs.stride;
+    plan_job.pad_top = attrs.pad_top;
+    plan_job.pad_bottom = attrs.pad_bottom;
+    plan_job.pad_left = attrs.pad_left;
+    plan_job.pad_right = attrs.pad_right;
+    plan_job.depthwise = attrs.depthwise;
+    plan_job.activation = attrs.silu ? arch::Activation::SiLU
+                                     : arch::Activation::None;
+    plan_job.input_layout = FeatureLayout::Aligned;
+    plan_job.compact_c3 = false;
+    const arch::Conv2dChannelPlan plan = arch.conv2d_channel_plan(plan_job);
+    if (direct_silu && plan.required) {
+        throw Error(ErrorCode::Unsupported,
+                    "direct-offset SiLU does not support input-channel tiling");
+    }
     ProgramAccess::retain(program, input.buffer());
     ProgramAccess::retain(program, output.buffer());
 
@@ -842,31 +887,27 @@ void encode_conv_host_public(Program& program, const Tensor& input,
     };
 
     Buffer bias_buffer;
-    const bool has_bias = !bias.empty();
+    const bool has_bias = !bias.empty() || direct_silu;
     if (has_bias) {
+        std::vector<float> shifted;
+        const std::vector<float>* values = &bias;
+        if (direct_silu) {
+            const float shift = arch.conv_silu_bias_shift();
+            if (!(shift > 0.0f)) {
+                throw Error(ErrorCode::Unsupported,
+                            "direct-offset SiLU has no backend bias shift");
+            }
+            shifted.assign(static_cast<std::size_t>(n), shift);
+            for (std::size_t i = 0; i < bias.size(); ++i) {
+                shifted[i] += bias[i];
+            }
+            values = &shifted;
+        }
         bias_buffer = detail::DeviceAccess::allocate(
-            state->device, bias.size() * sizeof(float), 0);
-        bias_buffer.write(bias.data(), bias.size() * sizeof(float));
+            state->device, values->size() * sizeof(float), 0);
+        bias_buffer.write(values->data(), values->size() * sizeof(float));
         ProgramAccess::retain(program, bias_buffer);
     }
-
-    arch::Conv2dJob plan_job;
-    plan_job.h = dims.in.h;
-    plan_job.w = dims.in.w;
-    plan_job.cin = c;
-    plan_job.cout = n;
-    plan_job.kernel = k;
-    plan_job.stride = attrs.stride;
-    plan_job.pad_top = attrs.pad_top;
-    plan_job.pad_bottom = attrs.pad_bottom;
-    plan_job.pad_left = attrs.pad_left;
-    plan_job.pad_right = attrs.pad_right;
-    plan_job.depthwise = attrs.depthwise;
-    plan_job.activation = attrs.silu ? arch::Activation::SiLU
-                                     : arch::Activation::None;
-    plan_job.input_layout = FeatureLayout::Aligned;
-    plan_job.compact_c3 = false;
-    const arch::Conv2dChannelPlan plan = arch.conv2d_channel_plan(plan_job);
 
     auto fill_conv_job = [&](arch::Conv2dJob& job, const Buffer& in_buf,
                              const Buffer& weight_buf, const Buffer& out_buf,
@@ -891,6 +932,8 @@ void encode_conv_host_public(Program& program, const Tensor& input,
                                          : arch::Activation::None;
         job.silu_scaled = activation_silu && attrs.silu_scaled;
         job.silu_scaled_keep = activation_silu && attrs.silu_scaled_keep;
+        job.silu_direct_offset = activation_silu && direct_silu;
+        job.input_offset = attrs.input_offset;
         job.input_layout = FeatureLayout::Aligned;
         job.compact_c3 = false;
     };

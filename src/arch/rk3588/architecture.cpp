@@ -89,6 +89,8 @@ public:
     }
 
     bool supports_scaled_silu() const override { return false; }
+    bool supports_silu_direct_offset() const override { return true; }
+    float conv_silu_bias_shift() const override { return 100.0f; }
     bool encode_silu(Program& program, const Buffer& input,
                      const Buffer& temp, const Buffer& output, uint32_t c,
                      uint32_t h, uint32_t w) override {

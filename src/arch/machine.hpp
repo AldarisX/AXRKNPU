@@ -45,6 +45,8 @@ struct Conv2dJob {
     Activation activation = Activation::None;
     bool silu_scaled = false;  // weights/bias pre-scaled by 1/F; SiLU output scaled by 1/restore
     bool silu_scaled_keep = false;  // leave the scaled FP16 intermediate in the output
+    bool silu_direct_offset = false;  // host API: write FP16 SiLU(x)+offset directly
+    float input_offset = 0.0f;  // constant offset carried by every input channel
     FeatureLayout input_layout = FeatureLayout::Compact;
     // First-layer compact C=3 path: input is NHWC FP16 with rows stored as
     // ceil(3W/4) groups of four elements; weight is [N/8][tap][8][4] FP16
@@ -329,6 +331,11 @@ public:
     // Optional SoC capabilities used by graph frontends to select fused
     // paths without hard-coding SoC names.
     virtual bool supports_scaled_silu() const { return false; }
+    // Direct FP16 SiLU output with a constant offset (RK3588 host-weight path).
+    virtual bool supports_silu_direct_offset() const { return false; }
+    // Constant added to host API conv biases to keep the direct SiLU LUT
+    // input away from zero (the backend's table is built for x + shift).
+    virtual float conv_silu_bias_shift() const { return 0.0f; }
     virtual bool supports_conv2d_add() const { return false; }
     virtual bool supports_int8_conv2d() const { return false; }
     // Optional backend path for y = x * sigmoid(x) over an FP16 feature.

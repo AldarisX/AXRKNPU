@@ -127,8 +127,16 @@ public:
     const DeviceInfo& info() const;
     // SoC capability queries for optional fused/graph optimizations.
     bool supports_scaled_silu() const;
+    bool supports_silu_direct_offset() const;
     bool supports_conv2d_add() const;
     bool supports_int8_conv2d() const;
+    // Query whether the active architecture would split a dense/depthwise
+    // convolution across input-channel chunks for CBUF feasibility.
+    bool conv2d_requires_channel_tiling(uint32_t h, uint32_t w, uint32_t cin,
+                                        uint32_t cout, uint32_t kernel,
+                                        uint32_t stride, uint32_t pad_top,
+                                        uint32_t pad_left,
+                                        bool depthwise) const;
     bool matmul_b_as_conv_weight_supported(uint32_t k, uint32_t n) const;
 
     // Allocate host-visible, non-cacheable device memory. The driver rounds

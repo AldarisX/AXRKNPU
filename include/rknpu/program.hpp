@@ -27,6 +27,13 @@ inline constexpr float kSiluScaledWeightScale = 1.0f / 22.13043f;
 // scaled by 1/kSiluScaledRestore and the consumer multiplies its input weights
 // by kSiluScaledRestore.
 inline constexpr float kSiluScaledRestore = 0.00390625f;
+// RK3588 direct offset SiLU writes FP16 SiLU(x) + this constant directly
+// (no FP32 intermediate or conversion task). The constant is above the SiLU
+// minimum (-0.2785) so every value stays positive (the hardware's signed
+// near-zero decode fault is avoided), and it is chosen in the [0.25,0.5) FP16
+// bin to keep the quantization step small. The consumer must compensate the
+// offset, e.g. by subtracting offset * sum(input weights) from its bias.
+inline constexpr float kSiluDirectOutputOffset = 0.3125f;
 
 struct Conv2dAttrs {
     uint32_t kernel = 0;
@@ -45,6 +52,18 @@ struct Conv2dAttrs {
     // the output is SiLU(x)/kSiluScaledRestore, so the consumer must multiply
     // its input weights by kSiluScaledRestore.
     bool silu_scaled_keep = false;
+    // RK3588 only, host-weight conv2d API: write FP16
+    // SiLU(x)+kSiluDirectOutputOffset directly instead of a separate FP32
+    // intermediate and conversion task. Requires silu=true, no residual, and
+    // a single input-channel chunk. The caller must compensate the offset in
+    // the consumer's bias.
+    bool silu_direct_offset = false;
+    // The input feature carries a constant offset (for example
+    // kSiluDirectOutputOffset from a silu_direct_offset producer). The
+    // convolution pads with this value so a constant bias correction is exact
+    // at the spatial borders. Must be exactly representable in FP16.
+    // Supported on RK3588.
+    float input_offset = 0.0f;
 };
 
 // Raw INT8 dense convolution geometry. Input, weights and output are raw

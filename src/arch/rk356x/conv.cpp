@@ -933,6 +933,10 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
         throw Error(ErrorCode::InvalidArgument,
                     "convolution input, weight and output buffers are required");
     }
+    if (job.input_offset != 0.0f) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3566 convolution input offset padding is not implemented");
+    }
     const bool pad_cin = job.cin == 8u;
     const bool pad_cout = job.cout == 4u;
     if (pad_cout && job.residual != nullptr) {

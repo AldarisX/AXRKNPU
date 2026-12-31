@@ -1,5 +1,6 @@
 #include "arch/rk3588/encoders.hpp"
 
+#include "arch/fp16.hpp"
 #include "arch/rk3588/activation_tables.hpp"
 #include "access.hpp"
 #include "program_internal.hpp"
@@ -221,13 +222,15 @@ void build_conv_task(Program& program, const Conv2dJob& job,
     const std::uint32_t dma_con1 = compact_c3 ? job.w : 4u * job.w;
     const std::uint32_t dma_con2 =
         compact_c3 ? job.w * (job.h - 1u) : job.w * (job.h - 4u);
+    const bool direct_silu = silu && job.silu_direct_offset;
+    const bool legacy_silu = silu && !direct_silu;
     const std::uint32_t full_plane_stride = hout * wout * 16u;
     const std::uint32_t surfaces =
-        (depthwise ? 4u : 2u) * (silu ? 2u : 1u);
+        (depthwise ? 4u : 2u) * (legacy_silu ? 2u : 1u);
     const std::uint32_t surface_add = surfaces * full_plane_stride;
     const std::uint32_t dpdu_cfg =
-        depthwise ? (silu ? 0x7feu : 0x36eu)
-                  : (silu ? 0x36eu : 0x126u);
+        legacy_silu ? (depthwise ? 0x7feu : 0x36eu)
+                    : (depthwise ? 0x36eu : 0x126u);
     // Dense conv atomic width is 16 channels; depthwise uses 32-channel
     // atoms (its task fields align the output tile up to 32).
     const std::uint32_t atom = depthwise ? 32u : 16u;
@@ -240,12 +243,13 @@ void build_conv_task(Program& program, const Conv2dJob& job,
         // core instead of emitting a separate DPU loader task.  The LUT
         // access writes precede the convolution's DPU wake word, so the
         // table is in place before the EW/LUT stage reads it.
+        const auto& lut = direct_silu ? kSiluDirectLut : kSiluLut;
         for (std::uint32_t table = 0; table < 2u; ++table) {
             body.push_back(encode_register(kTargetDpu, 0x4100,
                                            (2u | table) << 16));
             for (std::uint32_t i = 0; i < 513u; ++i) {
                 body.push_back(encode_register(kTargetDpu, 0x4104,
-                                               kSiluLut[table][i]));
+                                               lut[table][i]));
             }
         }
     }
@@ -303,6 +307,15 @@ void build_conv_task(Program& program, const Conv2dJob& job,
     for (std::uint32_t reg = 0x1140; reg <= 0x1184; reg += 4u) {
         cna(reg, 0u);
     }
+    if (job.input_offset != 0.0f) {
+        const std::uint16_t pad_bits =
+            arch::f32_to_f16(job.input_offset);
+        if (arch::f16_to_f32(pad_bits) != job.input_offset) {
+            throw Error(ErrorCode::Unsupported,
+                        "RK3588 convolution input offset is not FP16-exact");
+        }
+        cna(0x1184, (static_cast<std::uint32_t>(pad_bits) << 16) | pad_bits);
+    }
     core(0x3010, depthwise ? 0x202u : 0x200u);
     core(0x3014, ((band.out_rows - 1u) << 16) | (wout - 1u));
     core(0x3018, aligned_n - 1u);
@@ -310,7 +323,9 @@ void build_conv_task(Program& program, const Conv2dJob& job,
     core(0x3030, 0u);
 
     dpu(0x400c, depthwise ? 0x1fcu : 0x1e4u);
-    dpu(0x4010, silu ? 0xa8000002u : 0x48000002u);
+    dpu(0x4010, legacy_silu ? 0xa8000002u
+                             : (direct_silu && !depthwise ? 0x48000005u
+                                                          : 0x48000002u));
     dpu(0x4014, 0u);
     dpu(0x4020, static_cast<std::uint32_t>(output_addr));
     dpu(0x4024, full_plane_stride);
@@ -327,8 +342,11 @@ void build_conv_task(Program& program, const Conv2dJob& job,
     dpu(0x4058, aligned_n - 1u);
     dpu(0x405c, ((band.out_rows - 1u) << 16) | (wout - 1u));
     dpu(0x4060, silu ? 0x20040u : 0x53u);
-    dpu(0x4064, silu ? 0x80000000u : 0u);
-    dpu(0x4068, silu ? 0x69840000u : 0u);
+    // Direct offset SiLU: index = (x + 100) * 1024 - 92 * 1024.
+    dpu(0x4064, legacy_silu ? 0x80000000u
+                             : (direct_silu ? 0xc7b80000u : 0u));
+    dpu(0x4068, legacy_silu ? 0x69840000u
+                             : (direct_silu ? 0x64000000u : 0u));
     dpu(0x406c, 0u);
     dpu(0x4070, silu ? 0x302u : 0x383u);
     dpu(0x4074, 0u);
@@ -336,7 +354,7 @@ void build_conv_task(Program& program, const Conv2dJob& job,
     dpu(0x407c, 0u);
     dpu(0x4080, 0u);
     dpu(0x4084, 0x10001u);
-    dpu(0x4088, 0u);
+    dpu(0x4088, direct_silu ? 0x8000a000u : 0u);
     for (std::uint32_t reg = 0x4090; reg <= 0x40acu; reg += 4u) {
         dpu(reg, 0u);
     }
@@ -349,8 +367,11 @@ void build_conv_task(Program& program, const Conv2dJob& job,
             else if (reg == 0x410c) value = 0x50500u;
             else if (reg == 0x4110) value = 0xffffc000u;
             else if (reg == 0x411c) value = 0x4000u;
-            else if (reg == 0x4128) value = 0x40320000u;
-            else if (reg == 0x412c) value = 0x1a0u;
+            else if (reg == 0x4128) {
+                value = direct_silu ? 0x00010000u : 0x40320000u;
+            } else if (reg == 0x412c) {
+                value = direct_silu ? 0u : 0x1a0u;
+            }
         }
         dpu(reg, value);
     }
@@ -529,6 +550,21 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
         throw Error(ErrorCode::Unsupported,
                     "RK3588 convolution activation is not supported");
     }
+    if (job.silu_direct_offset) {
+        if (!silu) {
+            throw Error(ErrorCode::InvalidArgument,
+                        "RK3588 direct-offset SiLU requires SiLU activation");
+        }
+        if (job.silu_scaled || job.silu_scaled_keep) {
+            throw Error(ErrorCode::Unsupported,
+                        "RK3588 direct-offset SiLU cannot be scaled");
+        }
+    }
+    const bool direct_silu = silu && job.silu_direct_offset;
+    const bool legacy_silu = silu && !direct_silu;
+    const void* silu_lut_ptr =
+        direct_silu ? static_cast<const void*>(kSiluDirectLut)
+                    : static_cast<const void*>(kSiluLut);
 
     const auto device = ProgramAccess::state(program).device;
     // Tasks write whole channel atoms (16 for dense, 32 for depthwise), so
@@ -536,7 +572,7 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     // need room for the padded channel count.
     const std::uint32_t atom = depthwise ? 32u : 16u;
     const std::uint32_t storage_cout = ((job.cout + atom - 1u) / atom) * atom;
-    if (!silu) {
+    if (!legacy_silu) {
         const std::uint64_t required_output_bytes =
             static_cast<std::uint64_t>(storage_cout) * hout * wout * 2u;
         if (job.output->size_bytes() < required_output_bytes) {
@@ -546,7 +582,7 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     }
     Buffer intermediate;
     std::uint64_t intermediate_addr = 0;
-    if (silu) {
+    if (legacy_silu) {
         const std::uint64_t intermediate_bytes =
             static_cast<std::uint64_t>(storage_cout) * hout * wout * 4u;
         if (intermediate_bytes > kAddressLimit) {
@@ -732,7 +768,7 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     // convolution bands complete.  For large outputs, split the conversion
     // into independent 16-channel bands so it can use the spare cores.
     std::vector<Tile> convert_tiles;
-    if (silu && job.cout >= 16u && job.cout % 8u == 0u &&
+    if (legacy_silu && job.cout >= 16u && job.cout % 8u == 0u &&
         static_cast<std::uint64_t>(job.cout) * hout * wout >=
             200u * 1024u) {
         const std::uint32_t units = job.cout / 8u;
@@ -806,7 +842,7 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
                 : input_addr + static_cast<std::uint64_t>(band.in_start) *
                                    job.w * 16u;
         const std::uint64_t band_out_base =
-            (silu ? intermediate_addr : output_addr) +
+            (legacy_silu ? intermediate_addr : output_addr) +
             static_cast<std::uint64_t>(band.out_start) * wout * 16u;
         if (full_plane_stride > 0xffffffffu) {
             throw Error(ErrorCode::Unsupported,
@@ -838,20 +874,20 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
                 weight_ptr += static_cast<std::uint64_t>(tile.c0) * taps * 2u;
                 bias_ptr += static_cast<std::uint64_t>(tile.c0) * 4u;
                 const std::uint64_t out_channel_bytes =
-                    silu ? static_cast<std::uint64_t>(tile.c0 / 4u) *
-                               full_plane_stride
-                         : static_cast<std::uint64_t>(tile.c0 / 8u) *
-                               full_plane_stride;
+                    legacy_silu ? static_cast<std::uint64_t>(tile.c0 / 4u) *
+                                      full_plane_stride
+                                : static_cast<std::uint64_t>(tile.c0 / 8u) *
+                                      full_plane_stride;
                 out_ptr += out_channel_bytes;
             } else if (dense_channel_tiles) {
                 weight_ptr += static_cast<std::uint64_t>(tile.c0) *
                               job.cin * taps * 2u;
                 bias_ptr += static_cast<std::uint64_t>(tile.c0) * 4u;
                 out_ptr +=
-                    silu ? static_cast<std::uint64_t>(tile.c0 / 4u) *
-                               full_plane_stride
-                         : static_cast<std::uint64_t>(tile.c0 / 8u) *
-                               full_plane_stride;
+                    legacy_silu ? static_cast<std::uint64_t>(tile.c0 / 4u) *
+                                      full_plane_stride
+                                : static_cast<std::uint64_t>(tile.c0 / 8u) *
+                                      full_plane_stride;
             }
             const std::uint64_t actual_band_input_bytes =
                 compact_c3
@@ -926,7 +962,7 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
             : (parallel_cores - task_count % parallel_cores) %
                   parallel_cores;
     const bool fuse_shape_ok =
-        silu && task_count >= 2u && band_alignment_ok &&
+        legacy_silu && task_count >= 2u && band_alignment_ok &&
         job.cout % 8u == 0u && parallel_cores >= 1u &&
         pad_tasks < parallel_cores;
     // A parallel group immediately after a PPU task would end the preceding
@@ -952,8 +988,8 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
                 std::min<std::uint32_t>(task_count, parallel_cores);
         }
     } else if (silu) {
-        serial_lut_pending = ProgramAccess::state(program).core0_lut !=
-                             static_cast<const void*>(kSiluLut);
+        serial_lut_pending =
+            ProgramAccess::state(program).core0_lut != silu_lut_ptr;
     }
     if (can_parallel && silu && fuse_shape_ok && pad_tasks > 0u) {
         lut_scratch =
@@ -998,12 +1034,11 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     } else {
         emit_band_tasks();
         if (serial_lut_pending) {
-            ProgramAccess::state(program).core0_lut =
-                static_cast<const void*>(kSiluLut);
+            ProgramAccess::state(program).core0_lut = silu_lut_ptr;
         }
     }
 
-    if (silu && !fuse_convert) {
+    if (legacy_silu && !fuse_convert) {
         if (convert_tiles.size() >= 2u &&
             ProgramAccess::can_begin_parallel(program)) {
             ParallelScope parallel(program);
