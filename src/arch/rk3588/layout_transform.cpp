@@ -331,15 +331,45 @@ void encode_layout_transform(Program& program, const LayoutTransformJob& job) {
         // The hardware transpose reads T as its cube W dimension, which is
         // limited to 1024; larger T keeps the per-token path.
         if (row_stride % 8u == 0u && row_stride <= 0x7fffffffu && t <= 1024u) {
-            // View the feature as C=8, H=C/8, W=T and swap H/W with one
-            // DPU-only task.  Its output line stride is 2*row_stride bytes,
-            // so a padded normal row keeps its tail untouched while still
-            // writing [T][C] in a single task.
+            // View the feature as C=8, H=C/8, W=T and swap H/W with DPU-only
+            // task(s).  Each task's output line stride is 2*row_stride bytes,
+            // so a padded normal row keeps its tail untouched.  Large
+            // transforms split the C/8 channel groups across the cores: a
+            // chunk writes its columns of every output row with the full row
+            // pitch, and its source is one contiguous feature slice.
+            // Chunks over C/8 split the output columns across cores while
+            // every chunk keeps the full destination row pitch.
             const std::uint32_t dst_stride = 2u * row_stride;
-            RawTask task = make_hw_transpose_task(
-                static_cast<std::uint32_t>(fbase),
-                static_cast<std::uint32_t>(nbase), c / 8u, t, dst_stride);
-            ProgramAccess::append(program, std::move(task));
+            const std::uint32_t groups = c / 8u;
+            const std::uint64_t bytes =
+                static_cast<std::uint64_t>(c) * t * 2u;
+            std::uint32_t chunks = 1u;
+            if (groups >= 3u && bytes >= 128u * 1024u &&
+                ProgramAccess::can_begin_parallel(program)) {
+                chunks = std::min<std::uint32_t>(3u, groups);
+            }
+            if (chunks > 1u) {
+                ParallelScope parallel(program);
+                std::uint32_t g0 = 0;
+                for (std::uint32_t i = 0; i < chunks; ++i) {
+                    const std::uint32_t ng = groups / chunks +
+                        (i < groups % chunks ? 1u : 0u);
+                    const std::uint64_t src =
+                        fbase + static_cast<std::uint64_t>(g0) * t * 16u;
+                    const std::uint64_t dst =
+                        nbase + static_cast<std::uint64_t>(g0) * 16u;
+                    RawTask task = make_hw_transpose_task(
+                        static_cast<std::uint32_t>(src),
+                        static_cast<std::uint32_t>(dst), ng, t, dst_stride);
+                    ProgramAccess::append(program, std::move(task));
+                    g0 += ng;
+                }
+            } else {
+                RawTask task = make_hw_transpose_task(
+                    static_cast<std::uint32_t>(fbase),
+                    static_cast<std::uint32_t>(nbase), groups, t, dst_stride);
+                ProgramAccess::append(program, std::move(task));
+            }
         } else {
             // Padded normal rows keep the per-token path: RDMA gathers the
             // token's C channels across all feature planes (surface notch

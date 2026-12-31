@@ -177,9 +177,11 @@
   5×5 二维行求和（H=400 为 2 级）在每条带的 depthwise 阶段保持单任务时，同样
   按同一并行组执行。
 - RK3588 Feature↔normal / transpose / MatMul B 打包（实机验证）：
-  feature_to_normal 和 normal_to_feature 在硬件转置任务可用时都只发一个
+  feature_to_normal 和 normal_to_feature 在硬件转置任务可用时使用
   DPU-only task（perm `[0,1,3,2]`：Feature `[C][T]` 视为 C=8、H=C/8、W=T，
-  normal 反向视为 H=T、W=C/8，RDMA 跨步读后交换 H/W；关键寄存器
+  normal 反向视为 H=T、W=C/8，RDMA 跨步读后交换 H/W）。F2N 在 C/8≥3 且数据量
+  ≥128KB 时按通道组拆成最多 3 个并行任务，每任务写完整行步长下的列子区间；
+  其余仍单任务。关键寄存器
   `DATA_FORMAT=0x24000001`、`BS_OW_CFG=0x2`、`RDMA_SRC_DMA_CFG=(W-1)<<19`、
   `RDMA_SURF_NOTCH=-16W(H-1)`、`WDMA_SIZE_0=(W-1)<<16|(8W-1)`、
   `WDMA_SIZE_1=H-1`、`DST_SURF_STRIDE=SURFACE_ADD=2*row_stride`，默认 16H，
