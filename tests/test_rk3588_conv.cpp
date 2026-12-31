@@ -832,6 +832,163 @@ bool run_direct_offset_cv32_pair_case(Device& device) {
     return mismatches == 0;
 }
 
+bool run_direct_offset_add_chain_case(Device& device) {
+    constexpr unsigned C = 16, N = 16, H = 8, W = 8;
+    const std::size_t in_elems = static_cast<std::size_t>(C) * H * W;
+    const std::size_t w1_elems = static_cast<std::size_t>(N) * C;
+    const std::size_t w2_elems = static_cast<std::size_t>(N) * N * 3 * 3;
+    std::vector<float> in(in_elems), w1(w1_elems), w2(w2_elems), b1(N), b2(N);
+    for (std::size_t i = 0; i < in_elems; ++i) in[i] = sample_in(i);
+    for (std::size_t i = 0; i < w1_elems; ++i) w1[i] = sample_w(i);
+    for (std::size_t i = 0; i < w2_elems; ++i) w2[i] = sample_w(i + 133u);
+    for (unsigned i = 0; i < N; ++i) {
+        b1[i] = quant(0.02f * static_cast<float>(i % 5u) - 0.04f);
+        b2[i] = quant(0.015f * static_cast<float>(i % 3u) - 0.02f);
+    }
+    std::vector<float> b2_adj(N);
+    for (unsigned o = 0; o < N; ++o) {
+        double sum = 0.0;
+        for (unsigned z = 0; z < N * 3 * 3; ++z) sum += w2[o * N * 9 + z];
+        b2_adj[o] = b2[o] - rknpu::kSiluDirectOutputOffset * static_cast<float>(sum);
+    }
+    Tensor input = device.create_feature_tensor(
+        Shape({static_cast<int>(C), static_cast<int>(H), static_cast<int>(W)}));
+    device.write_feature(input, in);
+    Tensor mid_d = device.create_feature_tensor(
+        Shape({static_cast<int>(N), static_cast<int>(H), static_cast<int>(W)}));
+    Tensor add_d = device.create_feature_tensor(
+        Shape({static_cast<int>(N), static_cast<int>(H), static_cast<int>(W)}));
+    Tensor out_d = device.create_feature_tensor(
+        Shape({static_cast<int>(N), static_cast<int>(H), static_cast<int>(W)}));
+    Tensor mid_r = device.create_feature_tensor(
+        Shape({static_cast<int>(N), static_cast<int>(H), static_cast<int>(W)}));
+    Tensor add_r = device.create_feature_tensor(
+        Shape({static_cast<int>(N), static_cast<int>(H), static_cast<int>(W)}));
+    Tensor out_r = device.create_feature_tensor(
+        Shape({static_cast<int>(N), static_cast<int>(H), static_cast<int>(W)}));
+    Conv2dAttrs a1;
+    a1.kernel = 1;
+    a1.silu = true;
+    Conv2dAttrs a1d = a1;
+    a1d.silu_direct_offset = true;
+    Conv2dAttrs a2;
+    a2.kernel = 3;
+    a2.pad_top = a2.pad_bottom = a2.pad_left = a2.pad_right = 1;
+    a2.silu = true;
+    Conv2dAttrs a2d = a2;
+    a2d.input_offset = rknpu::kSiluDirectOutputOffset;
+    Program pd(device);
+    pd.conv2d(input, w1, b1, mid_d, a1d);
+    pd.binary(rknpu::BinaryOp::Add, mid_d, input, add_d);
+    pd.conv2d(add_d, w2, b2_adj, out_d, a2d);
+    pd.submit();
+    Program pr(device);
+    pr.conv2d(input, w1, b1, mid_r, a1);
+    pr.binary(rknpu::BinaryOp::Add, mid_r, input, add_r);
+    pr.conv2d(add_r, w2, b2, out_r, a2);
+    pr.submit();
+    const std::vector<float> gd = device.read_feature(out_d);
+    const std::vector<float> gr = device.read_feature(out_r);
+    double max_diff = 0.0;
+    int mismatches = 0;
+    for (std::size_t i = 0; i < gd.size(); ++i) {
+        const float diff = std::fabs(gd[i] - gr[i]);
+        if (diff > max_diff) max_diff = diff;
+        if (diff > 0.05f) {
+            if (mismatches < 8)
+                std::printf("direct-offset add chain mismatch %zu: got %g ref %g\n",
+                            i, gd[i], gr[i]);
+            ++mismatches;
+        }
+    }
+    std::printf("RK3588 conv direct-offset Add chain (direct+normal -> padded SiLU conv): %d/%zu mismatches, max diff %g\n",
+                mismatches, gd.size(), max_diff);
+    return mismatches == 0;
+}
+
+bool run_direct_offset_pool_concat_chain_case(Device& device) {
+    constexpr unsigned C = 16, H = 8, W = 8;
+    const std::size_t in_elems = static_cast<std::size_t>(C) * H * W;
+    const std::size_t w1_elems = static_cast<std::size_t>(C) * C;
+    const std::size_t w2_elems = static_cast<std::size_t>(C) * C * 2;
+    std::vector<float> in(in_elems), w1(w1_elems), w2(w2_elems), b1(C), b2(C);
+    for (std::size_t i = 0; i < in_elems; ++i) in[i] = sample_in(i);
+    for (std::size_t i = 0; i < w1_elems; ++i) w1[i] = sample_w(i);
+    for (std::size_t i = 0; i < w2_elems; ++i) w2[i] = sample_w(i + 211u);
+    for (unsigned i = 0; i < C; ++i) {
+        b1[i] = quant(0.02f * static_cast<float>(i % 5u) - 0.04f);
+        b2[i] = quant(0.015f * static_cast<float>(i % 3u) - 0.02f);
+    }
+    std::vector<float> b2_adj(C);
+    for (unsigned o = 0; o < C; ++o) {
+        double sum = 0.0;
+        for (unsigned z = 0; z < C * 2; ++z) sum += w2[o * C * 2 + z];
+        b2_adj[o] = b2[o] - rknpu::kSiluDirectOutputOffset * static_cast<float>(sum);
+    }
+    Tensor input = device.create_feature_tensor(
+        Shape({static_cast<int>(C), static_cast<int>(H), static_cast<int>(W)}));
+    device.write_feature(input, in);
+    Tensor mid_d = device.create_feature_tensor(
+        Shape({static_cast<int>(C), static_cast<int>(H), static_cast<int>(W)}));
+    Tensor pool_d = device.create_feature_tensor(
+        Shape({static_cast<int>(C), static_cast<int>(H), static_cast<int>(W)}));
+    Tensor cat_d = device.create_feature_tensor(
+        Shape({static_cast<int>(C * 2), static_cast<int>(H), static_cast<int>(W)}));
+    Tensor out_d = device.create_feature_tensor(
+        Shape({static_cast<int>(C), static_cast<int>(H), static_cast<int>(W)}));
+    Tensor mid_r = device.create_feature_tensor(
+        Shape({static_cast<int>(C), static_cast<int>(H), static_cast<int>(W)}));
+    Tensor pool_r = device.create_feature_tensor(
+        Shape({static_cast<int>(C), static_cast<int>(H), static_cast<int>(W)}));
+    Tensor cat_r = device.create_feature_tensor(
+        Shape({static_cast<int>(C * 2), static_cast<int>(H), static_cast<int>(W)}));
+    Tensor out_r = device.create_feature_tensor(
+        Shape({static_cast<int>(C), static_cast<int>(H), static_cast<int>(W)}));
+    rknpu::MaxPool2dAttrs pool;
+    pool.kernel_h = pool.kernel_w = 3;
+    pool.stride_h = pool.stride_w = 1;
+    pool.pad_top = pool.pad_bottom = pool.pad_left = pool.pad_right = 1;
+    Conv2dAttrs a1;
+    a1.kernel = 1;
+    a1.silu = true;
+    Conv2dAttrs a1d = a1;
+    a1d.silu_direct_offset = true;
+    Conv2dAttrs a2;
+    a2.kernel = 1;
+    a2.silu = true;
+    Conv2dAttrs a2d = a2;
+    a2d.input_offset = rknpu::kSiluDirectOutputOffset;
+    Program pd(device);
+    pd.conv2d(input, w1, b1, mid_d, a1d);
+    pd.max_pool2d(mid_d, pool_d, pool);
+    pd.concat({&mid_d, &pool_d}, cat_d);
+    pd.conv2d(cat_d, w2, b2_adj, out_d, a2d);
+    pd.submit();
+    Program pr(device);
+    pr.conv2d(input, w1, b1, mid_r, a1);
+    pr.max_pool2d(mid_r, pool_r, pool);
+    pr.concat({&mid_r, &pool_r}, cat_r);
+    pr.conv2d(cat_r, w2, b2, out_r, a2);
+    pr.submit();
+    const std::vector<float> gd = device.read_feature(out_d);
+    const std::vector<float> gr = device.read_feature(out_r);
+    double max_diff = 0.0;
+    int mismatches = 0;
+    for (std::size_t i = 0; i < gd.size(); ++i) {
+        const float diff = std::fabs(gd[i] - gr[i]);
+        if (diff > max_diff) max_diff = diff;
+        if (diff > 0.05f) {
+            if (mismatches < 8)
+                std::printf("direct-offset pool/concat chain mismatch %zu: got %g ref %g\n",
+                            i, gd[i], gr[i]);
+            ++mismatches;
+        }
+    }
+    std::printf("RK3588 conv direct-offset MaxPool+Concat chain: %d/%zu mismatches, max diff %g\n",
+                mismatches, gd.size(), max_diff);
+    return mismatches == 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -908,6 +1065,10 @@ int main(int argc, char** argv) {
             ok = run_direct_offset_depthwise_direct_chain_case(device) && ok;
         if (g_filter == nullptr || std::strcmp(g_filter, "raw_direct_offset_cv32pair") == 0)
             ok = run_direct_offset_cv32_pair_case(device) && ok;
+        if (g_filter == nullptr || std::strcmp(g_filter, "raw_direct_offset_add_chain") == 0)
+            ok = run_direct_offset_add_chain_case(device) && ok;
+        if (g_filter == nullptr || std::strcmp(g_filter, "raw_direct_offset_pool_concat") == 0)
+            ok = run_direct_offset_pool_concat_chain_case(device) && ok;
         ok = run_case(device, "raw_direct_offset_conv", 20, 20, 16, 32, 3, 1, 1, false, true, false, true, 0, true) && ok;
         ok = run_case(device, "raw_direct_offset_c256", 20, 20, 256, 256, 3, 1, 1, false, true, false, true, 0, true) && ok;
         ok = run_case(device, "raw_direct_offset_dw", 20, 20, 16, 16, 3, 1, 1, true, true, false, true, 0, true) && ok;

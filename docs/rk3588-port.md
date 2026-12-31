@@ -141,12 +141,25 @@
   （C=64/256 实测）。消费者以 `Conv2dAttrs::input_offset=0.3125` 让 CNA 的
   `PAD_CON1`（0x1184）以该 FP16 值填充空间 padding（两个 16-bit lane 都写），
   并从自身 bias 减 `0.3125*sum(输入权重)`，使常数偏移补偿在边界也精确。
-  yolo.cpp 只对“唯一消费者为卷积”的 SiLU 卷积启用，跳过 compact C3、量化、
-  输入通道分块、fused add；yolo11n 启用 30 个 producer（24 dense + 6
-  depthwise）。`YOLO_RKNPU_DIRECT_SILU=0` 可整体关闭。代价是零点附近 FP16
-  量化分辨率约 2^-12：7 模型 CPU 对比总体 rms 由 0.02715 增至 0.03085，
-  max diff 由 1.796 增至 1.847（yolo11n 0.327→0.368，yolo26n 0.805→1.275）；
-  只对 Detect 段启用 direct 时总体 rms 0.02634、max diff 1.796，与基线一致。
+  yolo.cpp 通过通用的偏移传播规划启用 direct：张量标记为携带 +0.3125 后，
+  该常量允许经 Split、输入一致的 Concat、仅一个输入带偏移的 Add，以及
+  正值输入上的 MaxPool/最近邻 Upsample 传播；偏移最终由卷积消费者用 bias
+  补偿和 `PAD_CON1` padding 抵消。可观测层输出、非偏移保持算子
+  （attention/MatMul/Softmax/Mul 等）强制标记 0；Add 的两个输入不能同时
+  带偏移（会变成 2×offset，规划器直接拒绝）；每个小的 Add 约束分量求最优
+  标记（当前各模型分量最多 5 个变量），以移除的转换元素数最大为目标。
+  跳过 compact C3、量化、输入通道分块、fused add。启用数（producers/
+  consumers）：best 34/40、yolo11n 49/62、yolo11s 49/62、yolo26n 57/74、
+  yolo26s 57/74、yolov8n 35/41、yolov8s 35/41，严格覆盖旧的单消费者
+  22/30/30/33/33/22/22 规划。`YOLO_RKNPU_DIRECT_SILU=0` 可整体关闭。
+  代价是零点附近 FP16 量化分辨率（约 2^-12）：7 模型 CPU 对比总体 rms 由
+  0.02715 增至 0.02840，max diff 由 1.796 变为 1.777（best 0.175→0.232、
+  yolo11n 0.327→0.457、yolo11s 0.950→0.559、yolo26n 0.805→1.347、
+  yolo26s 1.796→1.777、yolov8n 0.252→0.386、yolov8s 0.264→0.392）；
+  总体 rms 比仅单消费者 direct 的 0.03085 更低，整体精度接近基线。
+  配对基准（5 轮、正反顺序）：相对 round44 final 中位 1.054–1.077× /
+  0.928–0.960×（再快约 5–7%）；相对 round42 final 累计 1.106–1.156× /
+  0.868–0.909×（累计约 10–15%）。
 - RK3588 MaxPool（PPU）与最近邻 2× Upsample（DPU unpooling）（实机验证）：
   MaxPool 支持带 padding 的 k3/k5 等形状，W=20 的 5×5 s1 p2 会拆成两个
   strip 并带 notch；Upsample 支持 `[C][H][W]` 的多通道形状。Upsample 按
@@ -399,7 +412,10 @@ ctest --test-dir build --output-on-failure
   `raw_direct_offset_cv32pair`、`raw_direct_offset_dwchain`、
   `raw_direct_offset_dwdirect` 等两层至四层补偿链；覆盖 padding、
   input_offset、depthwise、256→256 通道 tile，全部 0 mismatch（最大误差约
-  0.003）。全量 `ctest` 37/37，约 77 s。
+  0.003）。新增 `raw_direct_offset_add_chain`（direct+normal 经 Add 后接
+  padded SiLU conv）与 `raw_direct_offset_pool_concat`（direct 经 MaxPool
+  与 Concat 后接 conv），最大误差分别约 0.001 与 0.00035。全量 `ctest`
+  37/37，约 77 s；yolo ctest 5/5，约 0.44 s。
 - `rk3588_pool_upsample`：通过，MaxPool（8×8×32 k5s1p2、20×20×64 k5s1p2、
   12×12×32 k3s1p1）与 Upsample（4×4×32、6×8×16、20×20×64）均 0 mismatch；
   `20x20x64` 覆盖 Upsample 通道组并行路径。
