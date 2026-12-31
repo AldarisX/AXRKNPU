@@ -240,6 +240,13 @@ int main() {
         ok = run_f2n(device, "c400t400", 400, 400, false) && ok;
         ok = run_f2n(device, "c64t400", 64, 400, true) && ok;
         ok = run_f2n(device, "c400t400", 400, 400, true) && ok;
+        ok = run_f2n(device, "c8t1", 8, 1, false) && ok;
+        ok = run_f2n(device, "c8t1024", 8, 1024, false) && ok;
+        ok = run_f2n(device, "c8t1025", 8, 1025, false) && ok;
+        ok = run_f2n(device, "c8t2048", 8, 2048, false) && ok;
+        ok = run_f2n(device, "c8t4096", 8, 4096, false) && ok;
+        ok = run_f2n(device, "c4096t400", 4096, 400, false) && ok;
+        ok = run_f2n(device, "c64t1", 64, 1, true) && ok;
         ok = run_bpack(device, "n400k32", 400, 32) && ok;
         ok = run_bpack(device, "n64k400", 64, 400) && ok;
         ok = run_bpack(device, "n400k32_zeroed", 400, 32, true) && ok;

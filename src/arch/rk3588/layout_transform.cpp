@@ -141,6 +141,109 @@ RawTask make_transfer_task(std::uint32_t src, std::uint32_t dst,
     return task;
 }
 
+// Hardware DPU-only transpose (perm [0,1,3,2]: swap H and W, C stays one
+// C2=8 atom).  Input and output are both viewed as cube layouts with C=8;
+// the strided RDMA read walks the input one column at a time and the DPU
+// writes the swapped cube.  For a Feature [C][T] this maps to a cubical
+// C=8, H=C/8, W=T input and a C=8, H=T, W=C/8 output whose memory is the
+// tightly packed normal [T][C].  The inverse direction uses the same task
+// with the input cube H=T, W=C/8.
+RawTask make_hw_transpose_task(std::uint32_t src, std::uint32_t dst,
+                               std::uint32_t h, std::uint32_t w,
+                               std::uint32_t dst_stride = 0u) {
+    // The transpose task's cube extents are field-limited; W is known good
+    // through 1024 and H through 512.  Larger shapes keep the per-token or
+    // per-group fallback paths.
+    if (h == 0u || w == 0u || h > 512u || w > 1024u) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 DPU transpose geometry is out of range");
+    }
+    const std::uint64_t surf_notch64 =
+        static_cast<std::uint64_t>(16u) * w * (h - 1u);
+    if (surf_notch64 > 0x7fffffffull) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 DPU transpose surface notch is out of range");
+    }
+    const std::uint32_t lanes = 8u * w - 1u;
+    const std::uint32_t notch_pair = lanes | (lanes << 16);
+    const std::uint32_t out_stride = dst_stride != 0u ? dst_stride
+                                                      : 16u * h;
+    if (out_stride < 16u * h) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 DPU transpose destination stride is too small");
+    }
+    RawTask task;
+    task.op_idx = 2u;
+    task.enable_mask = 0x18u;
+    task.int_mask = 0x300u;
+    task.int_clear = 0x1ffffu;
+    task.op_enable = 0x18u;
+    std::vector<std::uint64_t>& body = task.body;
+    body.reserve(72);
+    auto d = [&](std::uint32_t reg, std::uint32_t value) {
+        body.push_back(encode_register(kTargetDpu, reg, value));
+    };
+    auto r = [&](std::uint32_t reg, std::uint32_t value) {
+        body.push_back(encode_register(kTargetDpuRdma, reg, value));
+    };
+    d(0x4004, 0xeu);
+    r(0x5004, 0xeu);
+    d(0x400c, 0x1e5u);
+    d(0x4010, 0x24000001u);
+    d(0x4014, 0u);
+    d(0x4020, dst);
+    d(0x4024, out_stride);
+    d(0x4030, 0u);
+    d(0x4034, h - 1u);
+    d(0x4038, 0u);
+    d(0x403c, notch_pair);
+    d(0x4040, 0x53u);
+    d(0x4044, 0u);
+    d(0x4048, 0u);
+    d(0x404c, 0u);
+    d(0x4050, 0x2u);
+    d(0x4054, 0u);
+    d(0x4058, ((w - 1u) << 16) | lanes);
+    d(0x405c, h - 1u);
+    d(0x4060, 0x53u);
+    d(0x4064, 0u);
+    d(0x4068, 0u);
+    d(0x406c, 0u);
+    d(0x4070, 0x383u);
+    d(0x4074, 0u);
+    d(0x4078, 1u);
+    d(0x407c, 0u);
+    d(0x4080, 0u);
+    d(0x4084, 1u);
+    d(0x4088, 0u);
+    for (std::uint32_t reg = 0x4090; reg <= 0x40acu; reg += 4u) {
+        d(reg, 0u);
+    }
+    d(0x40c0, out_stride);
+    d(0x40c4, 0u);
+    for (std::uint32_t reg = 0x4100; reg <= 0x412cu; reg += 4u) {
+        d(reg, 0u);
+    }
+    r(0x500c, 0u);
+    r(0x5010, h - 1u);
+    r(0x5014, lanes);
+    r(0x5018, src);
+    r(0x501c, 0u);
+    r(0x5020, 0u);
+    r(0x5028, 0u);
+    r(0x502c, 0u);
+    r(0x5034, 1u);
+    r(0x5038, 0u);
+    r(0x5040, 0u);
+    r(0x5044, 0xf821u);
+    r(0x5048, (w - 1u) << 19);
+    r(0x504c, static_cast<std::uint32_t>(-static_cast<std::int64_t>(surf_notch64)));
+    r(0x5064, 0u);
+    r(0x5068, 0x01010101u);
+    r(0x506c, 0u);
+    return task;
+}
+
 void append_contiguous_copy(Program& program, std::uint32_t src,
                             std::uint32_t dst, std::uint32_t elements) {
     // One 1x1 "feature" pixel with `elements` FP16 channels.
@@ -225,37 +328,60 @@ void encode_layout_transform(Program& program, const LayoutTransformJob& job) {
     const std::uint32_t c = job.c;
     const std::uint32_t t = job.t;
     if (job.direction == LayoutTransformDirection::FeatureToNormal) {
-        // One task per token: RDMA gathers the token's C channels across all
-        // feature planes (surface notch skips T-1 other pixels), DPU writes
-        // C contiguous FP16 values into the normal row.
-        const std::uint32_t surf_notch = (t - 1u) * 16u;
-        // Every token writes its own normal row; the per-token DPU tasks are
-        // independent and can be spread across the NPU cores.
-        std::unique_ptr<ParallelScope> parallel;
-        if (t > 1u) parallel = std::make_unique<ParallelScope>(program);
-        for (std::uint32_t token = 0; token < t; ++token) {
-            RawTask task = make_transfer_task(
-                static_cast<std::uint32_t>(fbase + token * 16u),
-                static_cast<std::uint32_t>(nbase + token * row_stride * 2u),
-                1u, 1u, c, 0u, surf_notch,
-                1u, 1u, c, 16u, 0u, 16u);
+        // The hardware transpose reads T as its cube W dimension, which is
+        // limited to 1024; larger T keeps the per-token path.
+        if (row_stride % 8u == 0u && row_stride <= 0x7fffffffu && t <= 1024u) {
+            // View the feature as C=8, H=C/8, W=T and swap H/W with one
+            // DPU-only task.  Its output line stride is 2*row_stride bytes,
+            // so a padded normal row keeps its tail untouched while still
+            // writing [T][C] in a single task.
+            const std::uint32_t dst_stride = 2u * row_stride;
+            RawTask task = make_hw_transpose_task(
+                static_cast<std::uint32_t>(fbase),
+                static_cast<std::uint32_t>(nbase), c / 8u, t, dst_stride);
             ProgramAccess::append(program, std::move(task));
+        } else {
+            // Padded normal rows keep the per-token path: RDMA gathers the
+            // token's C channels across all feature planes (surface notch
+            // skips T-1 other pixels), DPU writes C contiguous FP16 values
+            // into the normal row.
+            const std::uint32_t surf_notch = (t - 1u) * 16u;
+            std::unique_ptr<ParallelScope> parallel;
+            if (t > 1u) parallel = std::make_unique<ParallelScope>(program);
+            for (std::uint32_t token = 0; token < t; ++token) {
+                RawTask task = make_transfer_task(
+                    static_cast<std::uint32_t>(fbase + token * 16u),
+                    static_cast<std::uint32_t>(nbase + token * row_stride * 2u),
+                    1u, 1u, c, 0u, surf_notch,
+                    1u, 1u, c, 16u, 0u, 16u);
+                ProgramAccess::append(program, std::move(task));
+            }
         }
     } else if (job.direction == LayoutTransformDirection::NormalToFeature) {
-        // One task per 8-channel group: RDMA reads T rows of that group's
-        // 16-byte atom from the normal rows (line notch skips the remaining
-        // C-8 channels of each row); DPU writes the contiguous feature plane.
-        const std::uint32_t groups = c / 8u;
-        const std::uint32_t skip_line = (groups - 1u) << 19;
-        std::unique_ptr<ParallelScope> parallel;
-        if (groups > 1u) parallel = std::make_unique<ParallelScope>(program);
-        for (std::uint32_t g = 0; g < groups; ++g) {
-            RawTask task = make_transfer_task(
-                static_cast<std::uint32_t>(nbase + g * 16u),
-                static_cast<std::uint32_t>(fbase + g * t * 16u),
-                1u, t, 8u, skip_line, 0u,
-                t, 1u, 8u, t * 16u, 0u, t * 16u);
+        if (t <= 512u) {
+            // The inverse is the same H/W swap: view normal [T][C] as C=8,
+            // H=T, W=C/8 and write the feature cube C=8, H=C/8, W=T.
+            RawTask task = make_hw_transpose_task(
+                static_cast<std::uint32_t>(nbase),
+                static_cast<std::uint32_t>(fbase), t, c / 8u);
             ProgramAccess::append(program, std::move(task));
+        } else {
+            // One task per 8-channel group for large T: RDMA reads T rows of
+            // that group's 16-byte atom from the normal rows (line notch skips
+            // the remaining C-8 channels of each row); DPU writes the
+            // contiguous feature plane.
+            const std::uint32_t groups = c / 8u;
+            const std::uint32_t skip_line = (groups - 1u) << 19;
+            std::unique_ptr<ParallelScope> parallel;
+            if (groups > 1u) parallel = std::make_unique<ParallelScope>(program);
+            for (std::uint32_t g = 0; g < groups; ++g) {
+                RawTask task = make_transfer_task(
+                    static_cast<std::uint32_t>(nbase + g * 16u),
+                    static_cast<std::uint32_t>(fbase + g * t * 16u),
+                    1u, t, 8u, skip_line, 0u,
+                    t, 1u, 8u, t * 16u, 0u, t * 16u);
+                ProgramAccess::append(program, std::move(task));
+            }
         }
     } else {
         throw Error(ErrorCode::InvalidArgument,

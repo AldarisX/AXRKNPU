@@ -169,8 +169,18 @@
   5×5 二维行求和（H=400 为 2 级）在每条带的 depthwise 阶段保持单任务时，同样
   按同一并行组执行。
 - RK3588 Feature↔normal / transpose / MatMul B 打包（实机验证）：
-  feature_to_normal 按 token 用 RDMA surface notch 收集 C 个通道；
-  normal_to_feature 按 8 通道组用 RDMA line notch 跳过正常行剩余通道；
+  feature_to_normal 和 normal_to_feature 在硬件转置任务可用时都只发一个
+  DPU-only task（perm `[0,1,3,2]`：Feature `[C][T]` 视为 C=8、H=C/8、W=T，
+  normal 反向视为 H=T、W=C/8，RDMA 跨步读后交换 H/W；关键寄存器
+  `DATA_FORMAT=0x24000001`、`BS_OW_CFG=0x2`、`RDMA_SRC_DMA_CFG=(W-1)<<19`、
+  `RDMA_SURF_NOTCH=-16W(H-1)`、`WDMA_SIZE_0=(W-1)<<16|(8W-1)`、
+  `WDMA_SIZE_1=H-1`、`DST_SURF_STRIDE=SURFACE_ADD=2*row_stride`，默认 16H，
+  行 padding 时 gap 不被写入）。字段上限为 H≤512、W≤1024：F2N 的
+  C=8,H=C/8,W=T 在 T≤1024 时单任务、T>1024 回退到每 token 一个
+  surface-notch gather；N2F 的 H=T,W=C/8 在 T≤512 时单任务、否则回退到每
+  8 通道组一个 line-notch 任务（实测 T=8192 的 N2F 回退超时，大 T N2F 仍受
+  原实现限制）。C=32/64/400、T=400 及 transpose 内部 padded 行
+  (C=400,stride=416) 均 0 mismatch。
   transpose_feature 走 F2N→B 打包→native-A identity MatMul 快路径；其内部
   F2N 把 normal 行步长补齐到 32 的倍数（多出的列保持零），内部 B 打包直接按
   补齐后的 K 打包，因此只剩完整 16×32 块，不再产生逐行 K 尾小拷贝。
@@ -335,10 +345,13 @@ ctest --test-dir build --output-on-failure
   depthwise 归约、row gather 与 Div），最大误差
   约 1.4e-5（scale=2 约 9.8e-5）；2 核回退约 1.1e-4；其余约 1e-3。
 - `rk3588_layout_transforms`：通过，F2N/N2F 在 C=32/64/400、T=400 上
-  0 mismatch；B 打包 `N=400,K=32` 与 `N=64,K=400`（含声明目标已清零的
+  0 mismatch（单任务 `[0,1,3,2]` DPU 转置）；c8t1、c8t1024 覆盖单任务尺寸
+  边界，c8t1025/c8t2048/c8t4096 覆盖 T>1024 的 per-token 回退，c4096t400
+  覆盖 H=C/8=512，c64t1 覆盖 N2F 小 T；B 打包 `N=400,K=32` 与 `N=64,K=400`
+  （含声明目标已清零的
   变体）与 host 打包逐 word 一致；transpose `C=16,T=64`、`C=64,T=400` 与
   `C=400,T=400` 均 0 mismatch。`C=400,T=400` 覆盖内部 normal 行步长补齐到
-  32 后的完整块 B 打包，`C=16,T=64` 覆盖 `C` 补齐到 32 的边界，`C=64,T=400`
+  32 后的单任务 padded F2N 与完整块 B 打包，`C=16,T=64` 覆盖 `C` 补齐到 32 的边界，`C=64,T=400`
   覆盖 `t=t=400` 大 B 打包的零填充跳过与数据拷贝并行路径；`N=400,K=32`
   覆盖 K=32 连续拷贝捷径，`N=64,K=400` 覆盖已清零小包的数据并行路径。
 - MatMul 新增 `400×32×400` 与 `400×400×64`（native A，非 32 倍数 N/K）
