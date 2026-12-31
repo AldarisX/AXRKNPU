@@ -429,6 +429,11 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
         parallel_bands && effective_cores == 3u &&
         ProgramAccess::can_begin_parallel(program);
 
+    // The aligned feature layout depends only on H*W, so [C][H] is
+    // physically identical to [C][1][H].  Full-row elementwise and Exp LUT
+    // passes therefore use H=1,W=h: the DPU gets one wide line per plane
+    // instead of h one-pixel lines.  The max/sum reductions keep their own
+    // PPU/convolution geometries.
     Buffer neg_max;
     Buffer shifted;
     Buffer shifted_half;
@@ -501,8 +506,8 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
             add.input_a = &input;
             add.input_b = &neg;
             add.output = &output;
-            add.h = h;
-            add.w = 1;
+            add.h = 1u;
+            add.w = h;
             add.c = band.ct;
             add.op = ElementwiseOp::Add;
             add.broadcast_b = true;
@@ -522,8 +527,8 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
                 mul.input_a = &input;
                 mul.input_b = &scale;
                 mul.output = &output;
-                mul.h = h;
-                mul.w = 1;
+                mul.h = 1u;
+                mul.w = h;
                 mul.c = band.ct;
                 mul.op = ElementwiseOp::Mul;
                 mul.broadcast_b = true;
@@ -586,8 +591,8 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
                 add.input_a = &input;
                 add.input_b = &neg;
                 add.output = &output;
-                add.h = h;
-                add.w = 1;
+                add.h = 1u;
+                add.w = h;
                 add.c = band.ct;
                 add.op = ElementwiseOp::Add;
                 add.broadcast_b = true;
@@ -598,8 +603,8 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
             add.input_a = job.input;
             add.input_b = &neg_max;
             add.output = &shifted;
-            add.h = h;
-            add.w = 1;
+            add.h = 1u;
+            add.w = h;
             add.c = c;
             add.op = ElementwiseOp::Add;
             add.broadcast_b = true;
@@ -626,8 +631,8 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
                     mul.input_a = &input;
                     mul.input_b = &scale;
                     mul.output = &output;
-                    mul.h = h;
-                    mul.w = 1;
+                    mul.h = 1u;
+                    mul.w = h;
                     mul.c = band.ct;
                     mul.op = ElementwiseOp::Mul;
                     mul.broadcast_b = true;
@@ -638,8 +643,8 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
                 mul.input_a = &shifted;
                 mul.input_b = &half_vec;
                 mul.output = &shifted_half;
-                mul.h = h;
-                mul.w = 1;
+                mul.h = 1u;
+                mul.w = h;
                 mul.c = c;
                 mul.op = ElementwiseOp::Mul;
                 mul.broadcast_b = true;
@@ -763,8 +768,8 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
             ActivationJob activation;
             activation.input = &inputs[i];
             activation.output = &outputs[i];
-            activation.h = h;
-            activation.w = 1;
+            activation.h = 1u;
+            activation.w = h;
             activation.c = channel_bands[i].ct;
             activation.op = ActivationOp::Exp;
             activation.lut_bn_mul = use_lut_bn ? exp_bn_bits : 0u;
@@ -777,8 +782,8 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
         ActivationJob activation;
         activation.input = &shifted_half;
         activation.output = &exp_buf;
-        activation.h = h;
-        activation.w = 1;
+        activation.h = 1u;
+        activation.w = h;
         activation.c = c;
         activation.op = ActivationOp::Exp;
         activation.lut_bn_mul = use_lut_bn ? exp_bn_bits : 0u;
@@ -870,8 +875,8 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
             div.input_a = &input;
             div.input_b = &sum;
             div.output = &output;
-            div.h = h;
-            div.w = 1;
+            div.h = 1u;
+            div.w = h;
             div.c = band.ct;
             div.op = ElementwiseOp::Div;
             div.broadcast_b = true;
@@ -927,8 +932,8 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
                 div.input_a = &input;
                 div.input_b = &sum;
                 div.output = &output;
-                div.h = h;
-                div.w = 1;
+                div.h = 1u;
+                div.w = h;
                 div.c = band.ct;
                 div.op = ElementwiseOp::Div;
                 div.broadcast_b = true;
@@ -939,8 +944,8 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
             div.input_a = &exp_buf;
             div.input_b = &sum_vec;
             div.output = job.output;
-            div.h = h;
-            div.w = 1;
+            div.h = 1u;
+            div.w = h;
             div.c = c;
             div.op = ElementwiseOp::Div;
             div.broadcast_b = true;
