@@ -144,22 +144,25 @@
   yolo.cpp 通过通用的偏移传播规划启用 direct：张量标记为携带 +0.3125 后，
   该常量允许经 Split、输入一致的 Concat、仅一个输入带偏移的 Add，以及
   正值输入上的 MaxPool/最近邻 Upsample 传播；偏移最终由卷积消费者用 bias
-  补偿和 `PAD_CON1` padding 抵消。可观测层输出、非偏移保持算子
-  （attention/MatMul/Softmax/Mul 等）强制标记 0；Add 的两个输入不能同时
-  带偏移（会变成 2×offset，规划器直接拒绝）；每个小的 Add 约束分量求最优
-  标记（当前各模型分量最多 5 个变量），以移除的转换元素数最大为目标。
-  跳过 compact C3、量化、输入通道分块、fused add。启用数（producers/
-  consumers）：best 34/40、yolo11n 49/62、yolo11s 49/62、yolo26n 57/74、
-  yolo26s 57/74、yolov8n 35/41、yolov8s 35/41，严格覆盖旧的单消费者
-  22/30/30/33/33/22/22 规划。`YOLO_RKNPU_DIRECT_SILU=0` 可整体关闭。
+  补偿和 `PAD_CON1` padding 抵消。非偏移保持算子（attention/MatMul/Softmax/
+  Mul 等）强制标记 0；Add 的两个输入不能同时带偏移（会变成 2×offset，规划器
+  直接拒绝）；每个小的 Add 约束分量求最优标记（当前各模型分量最多 5 个变量），
+  以移除的转换元素数最大为目标。跳过 compact C3、量化、输入通道分块、fused add。
+  顶层 layer 输出（索引 >=2）也可以携带偏移，`get()` 在外部读回（graph/layer
+  输出、--dump-node、--dump-layers）时统一减去 0.3125，因此读出仍为逻辑值；
+  graph outputs 和最早的 layer 0/1 强制保持普通值，因为 me=10 的 direct LUT
+  输出在约 63.7（加 offset 前约 64）饱和，而早期高层激活实测最高可达约 198
+  （layer 2 以后在测试图上均低于 21）。启用数（producers/consumers）：
+  best 48/59、yolo11n 64/82、yolo11s 64/82、yolo26n 71/94、yolo26s 71/94、
+  yolov8n 49/60、yolov8s 49/60。`YOLO_RKNPU_DIRECT_SILU=0` 可整体关闭。
   代价是零点附近 FP16 量化分辨率（约 2^-12）：7 模型 CPU 对比总体 rms 由
-  0.02715 增至 0.02840，max diff 由 1.796 变为 1.777（best 0.175→0.232、
-  yolo11n 0.327→0.457、yolo11s 0.950→0.559、yolo26n 0.805→1.347、
-  yolo26s 1.796→1.777、yolov8n 0.252→0.386、yolov8s 0.264→0.392）；
-  总体 rms 比仅单消费者 direct 的 0.03085 更低，整体精度接近基线。
-  配对基准（5 轮、正反顺序）：相对 round44 final 中位 1.054–1.077× /
-  0.928–0.960×（再快约 5–7%）；相对 round42 final 累计 1.106–1.156× /
-  0.868–0.909×（累计约 10–15%）。
+  0.02715 增至 0.02908，max diff 由 1.796 降至 1.247（best 0.175→0.113、
+  yolo11n 0.327→1.247、yolo11s 0.950→0.497、yolo26n 0.805→0.810、
+  yolo26s 1.796→1.143、yolov8n 0.252→0.383、yolov8s 0.264→0.627）；
+  整体 rms 与单轮传播前的 0.02840 接近，最大误差下降，但 yolo11n 的量化代价
+  更明显。配对基准（5 轮、正反顺序）：相对 round45 final 中位 1.046–1.086× /
+  0.912–0.938×（再快约 5–9%）；相对 round42 final 累计 1.186–1.258× /
+  0.783–0.856×（累计约 17–28%）。
 - RK3588 MaxPool（PPU）与最近邻 2× Upsample（DPU unpooling）（实机验证）：
   MaxPool 支持带 padding 的 k3/k5 等形状，W=20 的 5×5 s1 p2 会拆成两个
   strip 并带 notch；Upsample 支持 `[C][H][W]` 的多通道形状。Upsample 按
