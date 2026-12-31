@@ -289,18 +289,23 @@
   lane 因此能分散到不同核；各链内部顺序与 LUT 重载不变），合并切片末尾只做
   一个屏障。切片数量不同的 lane 在较短 lane 耗尽后自然退出；切片末尾是
   需要驱动复位的 PPU 任务时不合并；少于两条非空 lane 的批次按常规提交。
-  `begin_batch_lane`/`end_parallel_batch` 会清空 `core0_lut` 跟踪，保证合并
-  重排后后续串行 LUT 用户重新装表。yolo.cpp 的 attention 以每个 head 为一条
-  lane，把 qT、QK、softmax、probsT、vT、vF2N、vPack、PV 各 stage 跨 head
-  合并；detect head 的三个尺度分支按卷积 run 自动识别为 lane，跨尺度的同
-  序号切片合并，夹在 run 之间的节点（如 Concat）延后发射。yolo11n 的切片数
-  从 84 降到 67，yolo26s 从 184 降到 112；7 个模型的 CPU 对比统计和输出行
-  与改动前完全一致。带降温 5 轮正反配对（相对 round49；正序 A=round49/
-  B=round50，>1 为 round50 快；反序相反）：yolo11n 1.040×/0.970×、
-  yolo26s 1.050×/0.979×、yolov8s 1.043×/0.954×；3 轮抽测 best
-  1.056×/0.939×、yolo11s 1.045×/0.959×、yolo26n 1.008×/0.989×、
-  yolov8n 1.080×/0.936×，约 3%～8% 的收益。基准每模型 10 s 间隔并监控温度
-  （约 38–46°C）。direct-offset SiLU 卷积（无 FP32 中间缓冲）在 PPU 之后
+  `begin_batch_lane`/`end_parallel_batch` 会清除 `core0_lut` 跟踪，保证合并
+  重排后后续串行 LUT 用户重新装表。yolo.cpp 的 attention 把每个 head 的 q
+  分支（qT、QK、softmax、probsT）和 v 分支（vT、vF2N、vPack）拆成独立
+  lane，同一 head 的 q/v 与各 head 的同序号切片合并，PV 卷积再由第二个批次
+  跨 head 合并，因此 attention 每块的切片数从 11 降到 5–7（attention 不使用
+  融合 SiLU，LUT 状态无影响）。detect head 的三个尺度分支按卷积 run 自动
+  识别为 lane，并在每个 run 内按数据依赖拆出互不依赖的连续子链（如一个
+  尺度内的 cv2/cv3 分支）作为独立 lane，跨尺度的同序号切片合并，夹在 run
+  之间的节点（如 Concat）延后发射；只对含多个 run 的簇启用子链拆分，避免
+  打断单核串行长链。yolo11n 的切片数累计从 84 降到 60，yolo26s 从 184 降到
+  101；7 个模型的 CPU 对比统计和输出行与改动前完全一致。带降温 3 轮正反
+  配对（相对 round50；正序 A=round50/B=round51，>1 为 round51 快；反序
+  相反）：yolo11n 1.027×/0.953×、yolo26s 1.043×/0.980×、yolov8s
+  1.018×/0.982×、best 1.018×/0.987×、yolo11s 1.022×/0.981×、yolo26n
+  1.062×/0.962×、yolov8n 1.020×/0.987×，约 2%～6% 的收益（yolo26n 最
+  明显）。基准每模型 10 s 间隔并监控温度（约 40–44°C）。direct-offset SiLU
+  卷积（无 FP32 中间缓冲）在 PPU 之后
   被阻塞时也通过 `lut_scratch` 插入一个微型 DPU copy 桥接任务，使其
   task_count≥2 的并行计划不再退化为串行（SPPF.cv2 512→256 1×1）。
 - 通道原子写越界修复：卷积任务会写入对齐后的完整通道原子（dense 16、
