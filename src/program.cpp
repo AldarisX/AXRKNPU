@@ -167,6 +167,10 @@ void Program::begin_batch_lane() {
     }
     st.lane_open = true;
     st.open_lane_begin = st.tasks.size();
+    // Each lane is an independent scheduling chain and may end up on a
+    // different core in a merged slice. Forget the core-0 LUT state so the
+    // lane's first serial LUT user reloads its table on whatever core runs it.
+    st.core0_lut = nullptr;
 }
 
 void Program::end_batch_lane() {
@@ -200,6 +204,10 @@ void Program::end_parallel_batch() {
                     "end_parallel_batch while a lane is still open");
     }
     st.batch_open = false;
+    // The last lane may have run on a core other than core 0 (or on a core
+    // that later merged chains changed); subsequent serial work must reload
+    // its LUT instead of trusting the tracked core-0 table.
+    st.core0_lut = nullptr;
     TaskBatch batch = std::move(st.open_batch);
     st.open_batch = TaskBatch{};
     batch.end = st.tasks.size();
@@ -347,68 +355,75 @@ void Program::submit() {
                 lanes.push_back(build_range_slices(lane.begin, lane.end));
                 if (lanes.back().empty()) return false;
             }
-            const std::size_t slice_count = lanes[0].size();
-            bool mergeable = lanes.size() >= 2u;
-            for (const auto& lane_slices : lanes) {
-                if (lane_slices.size() != slice_count) mergeable = false;
-            }
-            for (std::size_t k = 0; mergeable && k < slice_count; ++k) {
-                const JobSlice& first = lanes[0][k];
-                for (const auto& lane_slices : lanes) {
-                    const JobSlice& other = lane_slices[k];
-                    std::size_t range_total = 0;
-                    for (const CoreRange& range : other.ranges)
-                        range_total += range.count;
-                    if (other.ranges.size() != first.ranges.size() ||
-                        other.core_mask != first.core_mask ||
-                        other.order.size() != range_total) {
-                        mergeable = false;
-                        break;
-                    }
+            std::size_t max_slices = 0;
+            for (const auto& lane_slices : lanes)
+                max_slices = std::max(max_slices, lane_slices.size());
+            for (std::size_t k = 0; k < max_slices; ++k) {
+                std::vector<std::size_t> participants;
+                for (std::size_t l = 0; l < lanes.size(); ++l) {
+                    if (k < lanes[l].size()) participants.push_back(l);
                 }
+                bool merge = participants.size() >= 2u;
                 // A PPU task at the end of a lane's slice needs the driver
-                // cleanup reset; keep such lanes unmerged so every required
+                // cleanup reset; keep such slices unmerged so every required
                 // reset still follows its slice.
-                for (const auto& lane_slices : lanes) {
-                    if (state_->tasks[lane_slices[k].order.back()]
+                for (std::size_t l : participants) {
+                    if (state_->tasks[lanes[l][k].order.back()]
                             .reset_after_submit) {
-                        mergeable = false;
-                        break;
+                        merge = false;
                     }
                 }
-            }
-            if (mergeable) {
-                for (std::size_t k = 0; k < slice_count; ++k) {
-                    const std::size_t cores = lanes[0][k].ranges.size();
-                    JobSlice merged;
-                    merged.core_mask = lanes[0][k].core_mask;
-                    std::size_t total = 0;
-                    for (const auto& lane_slices : lanes)
-                        total += lane_slices[k].order.size();
-                    merged.order.reserve(total);
-                    for (std::size_t core = 0; core < cores; ++core) {
-                        const std::uint32_t merged_begin =
-                            static_cast<std::uint32_t>(merged.order.size());
-                        for (const auto& lane_slices : lanes) {
-                            const JobSlice& lane_slice = lane_slices[k];
-                            const CoreRange& range = lane_slice.ranges[core];
-                            for (std::uint32_t q = 0; q < range.count; ++q) {
-                                merged.order.push_back(
-                                    lane_slice.order[range.start + q]);
-                            }
+                if (!merge) {
+                    for (std::size_t l : participants) {
+                        slices.push_back(std::move(lanes[l][k]));
+                    }
+                    continue;
+                }
+                // Each lane slice is a set of per-core task chains.  Chains
+                // from independent lanes are themselves independent, so
+                // redistribute whole chains over the cores instead of
+                // concatenating lane 0's chain onto core 0 with lane 1's:
+                // that spreads serial lanes across cores and balances lanes
+                // with differing core counts.  Chains stay intact inside a
+                // core, preserving per-core ordering and LUT reloads.
+                struct ChainRef {
+                    const JobSlice* slice = nullptr;
+                    const CoreRange* range = nullptr;
+                };
+                std::vector<ChainRef> chains;
+                std::size_t total = 0;
+                for (std::size_t l : participants) {
+                    const JobSlice& lane_slice = lanes[l][k];
+                    for (const CoreRange& range : lane_slice.ranges) {
+                        chains.push_back(ChainRef{&lane_slice, &range});
+                        total += range.count;
+                    }
+                }
+                const std::size_t cores = std::min<std::size_t>(
+                    max_cores, std::max<std::size_t>(1u, chains.size()));
+                JobSlice merged;
+                merged.order.reserve(total);
+                for (std::size_t core = 0; core < cores; ++core) {
+                    const std::uint32_t merged_begin =
+                        static_cast<std::uint32_t>(merged.order.size());
+                    for (std::size_t ci = core; ci < chains.size();
+                         ci += cores) {
+                        const ChainRef& chain = chains[ci];
+                        for (std::uint32_t q = 0; q < chain.range->count; ++q) {
+                            merged.order.push_back(
+                                chain.slice->order[chain.range->start + q]);
                         }
-                        merged.ranges.push_back(CoreRange{
-                            merged_begin,
-                            static_cast<std::uint32_t>(
-                                merged.order.size() - merged_begin)});
                     }
-                    slices.push_back(std::move(merged));
+                    merged.ranges.push_back(CoreRange{
+                        merged_begin,
+                        static_cast<std::uint32_t>(
+                            merged.order.size() - merged_begin)});
                 }
-            } else {
-                auto fallback = build_range_slices(batch.begin, batch.end);
-                for (JobSlice& slice : fallback) {
-                    slices.push_back(std::move(slice));
-                }
+                merged.core_mask =
+                    cores <= 1u
+                        ? profile.default_core_mask
+                        : ((std::uint32_t{1} << cores) - 1u);
+                slices.push_back(std::move(merged));
             }
             return true;
         };

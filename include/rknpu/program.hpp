@@ -131,12 +131,16 @@ public:
     // Group several mutually independent task lanes into one submission
     // schedule. Call begin_parallel_batch(), then for every lane call
     // begin_batch_lane() ... end_batch_lane(); end_parallel_batch() closes
-    // the batch. All lanes must emit the same sequence of scheduling slices
-    // (the same task structure); corresponding slices are merged into one
-    // slice and their per-core task chains concatenated. This removes the
-    // barrier between independent lanes while keeping the original per-core
-    // ordering inside each lane. A batch whose lanes have different slice
-    // structure is executed with the normal per-lane barriers.
+    // the batch. The scheduling slices of all lanes are merged by index:
+    // the per-core task chains of the lanes that still have a slice at that
+    // index are redistributed round-robin over up to the hardware core count,
+    // so independent lanes share one submission barrier instead of one per
+    // lane. A lane's chains stay intact on a core (original ordering and LUT
+    // reloads preserved); a slice whose lane tail is a PPU task that needs the
+    // driver cleanup reset is not merged, and lanes with fewer slices simply
+    // stop participating once exhausted. Lanes must be truly independent
+    // (no data dependence between lanes). Batches with fewer than two
+    // non-empty lanes are ignored and submit normally.
     void begin_parallel_batch();
     void begin_batch_lane();
     void end_batch_lane();

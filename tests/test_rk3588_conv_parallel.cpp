@@ -297,9 +297,74 @@ bool run_batch_lanes_test(Device& device) {
     return diff == 0.f;
 }
 
+bool run_batch_partial_test(Device& device) {
+    // Lanes with unequal slice counts merge their common slices and run the
+    // remaining slices afterwards.  Lane 0 is one parallel convolution; lane 1
+    // is a convolution followed by an elementwise Add (two slices).  Both use
+    // SiLU so per-core LUT reloads and chain redistribution are exercised.
+    constexpr int C = 128, N = 128, H = 40, W = 40;
+    std::vector<float> x((size_t)C * H * W), extra((size_t)N * H * W);
+    std::vector<float> w((size_t)N * C);
+    for (size_t i = 0; i < x.size(); ++i)
+        x[i] = (float)((int)(i * 13u + 5u) % 41 - 20) / 32.f;
+    for (size_t i = 0; i < extra.size(); ++i)
+        extra[i] = (float)((int)(i * 29u + 3u) % 43 - 21) / 32.f;
+    for (size_t i = 0; i < w.size(); ++i)
+        w[i] = (float)((int)(i * 7u + 1u) % 23 - 11) / 128.f;
+    std::vector<float> bias(N, 0.f);
+    auto packed = device.pack_conv_weight_fp16(w, N, C, 1);
+    Buffer wbuf = device.allocate(packed.size() * 2u);
+    wbuf.write(packed.data(), packed.size() * 2u);
+    Buffer bbuf = make_bias(device, bias);
+    Tensor in = make_feature(device, C, H, W);
+    Tensor ex = make_feature(device, N, H, W);
+    device.write_feature(in, x);
+    device.write_feature(ex, extra);
+    Tensor out0 = make_feature(device, N, H, W);
+    Tensor out1 = make_feature(device, N, H, W);
+    Tensor tmp = make_feature(device, N, H, W);
+    Tensor out0_ref = make_feature(device, N, H, W);
+    Tensor out1_ref = make_feature(device, N, H, W);
+    Conv2dAttrs attrs;
+    attrs.kernel = 1;
+    attrs.stride = 1;
+    attrs.silu = true;
+
+    Program ref(device);
+    ref.conv2d(in, wbuf, bbuf, out0_ref, attrs);
+    ref.conv2d(in, wbuf, bbuf, tmp, attrs);
+    ref.binary(rknpu::BinaryOp::Add, tmp, ex, out1_ref);
+    ref.submit();
+
+    Program batch(device);
+    batch.begin_parallel_batch();
+    batch.begin_batch_lane();
+    batch.conv2d(in, wbuf, bbuf, out0, attrs);
+    batch.end_batch_lane();
+    batch.begin_batch_lane();
+    batch.conv2d(in, wbuf, bbuf, tmp, attrs);
+    batch.binary(rknpu::BinaryOp::Add, tmp, ex, out1);
+    batch.end_batch_lane();
+    batch.end_parallel_batch();
+    batch.submit();
+
+    const std::vector<float> a = read_output(device, out0);
+    const std::vector<float> b = read_output(device, out1);
+    const std::vector<float> ar = read_output(device, out0_ref);
+    const std::vector<float> br = read_output(device, out1_ref);
+    float diff = 0.f;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff = std::max(diff, std::fabs(a[i] - ar[i]));
+        diff = std::max(diff, std::fabs(b[i] - br[i]));
+    }
+    std::printf("RK3588 parallel batch partial lanes (unequal slices): max diff %g\n",
+                diff);
+    return diff == 0.f;
+}
+
 bool run_batch_fallback_test(Device& device) {
-    // Lanes with different slice structures must still execute correctly via
-    // the normal per-lane barriers.
+    // Lanes with different slice counts merge their common slices and run
+    // the remaining slices afterwards.
     constexpr int C = 32, N = 32, H = 16, W = 16;
     std::vector<float> x((size_t)C * H * W);
     std::vector<float> w((size_t)N * C);
@@ -351,7 +416,7 @@ bool run_batch_fallback_test(Device& device) {
         diff = std::max(diff, std::fabs(a[i] - ar[i]));
         diff = std::max(diff, std::fabs(b[i] - br[i]));
     }
-    std::printf("RK3588 parallel batch fallback (mismatched lanes): max diff %g\n",
+    std::printf("RK3588 parallel batch mismatched lanes: max diff %g\n",
                 diff);
     return diff == 0.f;
 }
@@ -434,6 +499,7 @@ int main() {
         bool ok = run_guard_unit_test(device);
         ok = run_batch_lanes_test(device) && ok;
         ok = run_batch_fallback_test(device) && ok;
+        ok = run_batch_partial_test(device) && ok;
         ok = run_batch_api_errors_test(device) && ok;
         ok = run_conv_case(device) && ok;
         ok = run_ppu_boundary_case(device) && ok;

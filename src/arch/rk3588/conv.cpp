@@ -1015,15 +1015,25 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
         parallel_cores >= 1u && pad_tasks < parallel_cores;
     // A parallel group immediately after a PPU task would end the preceding
     // serial slice in the PPU, forcing the driver's ~100 ms cleanup reset.
-    // When a large, fuseable convolution is blocked only by such a boundary,
-    // a tiny serial DPU copy first makes that slice end in a non-PPU task; the
-    // convolution and its fused conversions can then run on all cores.
+    // When a large convolution is blocked only by such a boundary, a tiny
+    // serial DPU copy first makes that slice end in a non-PPU task; the
+    // convolution and its fused conversions can then run on all cores.  A
+    // direct-offset SiLU convolution has no FP32 intermediate, so it bridges
+    // through the scratch buffer instead.
     const bool bridge_ppu =
-        fuse_shape_ok && !can_parallel_direct && parallel_cores >= 2u &&
+        (fuse_shape_ok || (direct_silu && task_count >= 2u)) &&
+        !can_parallel_direct && parallel_cores >= 2u &&
         conv_macs >= 40u * 1000u * 1000u;
     if (bridge_ppu) {
-        append_feature_copy(program, intermediate, 0u, intermediate, 16u,
-                            1u, 1u, 8u);
+        if (legacy_silu) {
+            append_feature_copy(program, intermediate, 0u, intermediate, 16u,
+                                1u, 1u, 8u);
+        } else {
+            (void)ProgramAccess::lut_scratch_address(program, 2u, 16u);
+            const Buffer& scratch = ProgramAccess::state(program).lut_scratch;
+            append_feature_copy(program, scratch, 0u, scratch, 16u,
+                                1u, 1u, 8u);
+        }
     }
     can_parallel = can_parallel_direct;
     if (bridge_ppu) {
