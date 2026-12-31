@@ -312,6 +312,8 @@ int main(int argc, char** argv) {
         ok = run_case(device, "c16n32h80", 80, 80, 16, 32, 3, 1, 1, false, true, false) && ok;
         ok = run_case(device, "c32n32h80", 80, 80, 32, 32, 3, 1, 1, false, true, false) && ok;
         ok = run_case(device, "c128n256_40", 40, 40, 128, 256, 1, 1, 0, false, true, false) && ok;
+        ok = run_case(device, "k1_qk", 20, 20, 32, 400, 1, 1, 0, false, false, false) && ok;
+        ok = run_case(device, "k1_c128n256_20", 20, 20, 128, 256, 1, 1, 0, false, true, false) && ok;
         ok = run_case(device, "c128n64_40", 40, 40, 128, 64, 1, 1, 0, false, true, false) && ok;
         ok = run_case(device, "c128n80_40", 40, 40, 128, 80, 1, 1, 0, false, true, false) && ok;
         ok = run_case(device, "c96n64h80", 80, 80, 96, 64, 1, 1, 0, false, true, false) && ok;

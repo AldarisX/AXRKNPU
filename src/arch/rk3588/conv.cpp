@@ -615,9 +615,14 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     // there are only one or two spatial bands, splitting the output into up
     // to three balanced tiles lets the free cores work on independent output
     // channel slices instead of leaving cores idle.
-    if (!depthwise && !compact_c3 && job.kernel > 1u &&
+    // Output-channel tiling re-reads the input feature for every tile.  For
+    // 1x1 layers that is only worthwhile when the weights dominate the
+    // feature bytes (for example the attention QK convolution 32->400 at
+    // 20x20); input-heavy 1x1 layers keep their spatial band plan.
+    if (!depthwise && !compact_c3 &&
         job.cout % 16u == 0u && job.cout >= 128u &&
-        plan.bands.size() <= 2u) {
+        plan.bands.size() <= 2u &&
+        (job.kernel > 1u || weight_bytes * 2u > input_bytes)) {
         const std::uint32_t units = job.cout / 16u;
         const std::uint32_t ntiles = 3u;
         tiles.clear();
