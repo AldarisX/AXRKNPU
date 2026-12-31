@@ -253,6 +253,8 @@ int main() {
         ok = run_bpack(device, "n400k416_zeroed", 400, 416, true) && ok;
         ok = run_bpack(device, "n64k400_zeroed", 64, 400, true) && ok;
         ok = run_bpack_from_feature(device, "n400k32_direct", 400, 32) && ok;
+        ok = run_transpose(device, "c256t64", 256, 64) && ok;
+        ok = run_transpose(device, "c256t8", 256, 8) && ok;
         ok = run_transpose(device, "c16t64", 16, 64) && ok;
         ok = run_transpose(device, "c64t400", 64, 400) && ok;
         ok = run_transpose(device, "c400t400", 400, 400) && ok;

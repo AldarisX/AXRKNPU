@@ -191,9 +191,13 @@
   8 通道组一个 line-notch 任务（实测 T=8192 的 N2F 回退超时，大 T N2F 仍受
   原实现限制）。C=32/64/400、T=400 及 transpose 内部 padded 行
   (C=400,stride=416) 均 0 mismatch。
-  transpose_feature 走 F2N→B 打包→native-A identity MatMul 快路径；其内部
-  F2N 把 normal 行步长补齐到 32 的倍数（多出的列保持零），内部 B 打包直接按
-  补齐后的 K 打包，因此只剩完整 16×32 块，不再产生逐行 K 尾小拷贝。
+  transpose_feature 有两种快路径：C≥256 且 C/T 均为 8 的倍数时，F2N 写连续
+  [T][C] normal，再按每 8 个输出通道组发一个 DPU-only perm `[0,2,3,1]`
+  任务（C=H=8，`TP_ORG_EN` 写回器把 lane 写到 `DST_SURF_STRIDE=16` 的输出
+  平面），直接得到 feature `[T][C]`；否则走 F2N→B 打包→native-A identity
+  MatMul 路径。后者的内部 F2N 把 normal 行步长补齐到 32 的倍数（多出的列
+  保持零），内部 B 打包直接按补齐后的 K 打包，因此只剩完整 16×32 块，不再
+  产生逐行 K 尾小拷贝。
   B 打包按 16×32 块用 line notch 搬运（K 尾块逐行写有效前缀并清零块）；完整
   16 行 N 组在同一 32 元素 K 组下由一条 DPU-only task 批量写入（源行用 line
   notch 跨行读取，输出 8 通道 surface 按 `kgroups*1024` 字节步进，即
@@ -366,8 +370,9 @@ ctest --test-dir build --output-on-failure
   边界，c8t1025/c8t2048/c8t4096 覆盖 T>1024 的 per-token 回退，c4096t400
   覆盖 H=C/8=512，c64t1 覆盖 N2F 小 T；B 打包 `N=400,K=32`、`N=64,K=400`
   （含声明目标已清零的变体）与 `N=400,K=416` 的完整 N 组批量路径与 host
-  打包逐 word 一致；transpose `C=16,T=64`、`C=64,T=400` 与
-  `C=400,T=400` 均 0 mismatch。`C=400,T=400` 覆盖内部 normal 行步长补齐到
+  打包逐 word 一致；transpose `C=16,T=64`、`C=64,T=400`、
+  `C=256,T=64`、`C=256,T=8` 与 `C=400,T=400` 均 0 mismatch；后两者覆盖
+  `[0,2,3,1]` 通道转置路径（多组并行与单组任务）。`C=400,T=400` 覆盖内部 normal 行步长补齐到
   32 后的单任务 padded F2N 与完整块 B 打包，`C=16,T=64` 覆盖 `C` 补齐到 32 的边界，`C=64,T=400`
   覆盖 `t=t=400` 大 B 打包的零填充跳过与数据拷贝并行路径；`N=400,K=32`
   覆盖 K=32 连续拷贝捷径，`N=64,K=400` 覆盖已清零小包的数据并行路径。

@@ -244,6 +244,93 @@ RawTask make_hw_transpose_task(std::uint32_t src, std::uint32_t dst,
     return task;
 }
 
+// Hardware DPU-only perm [0,2,3,1] (C = H = one 8-lane atom).  The input
+// cube is [C=8][H=8][W=w] stored as 8 rows of w*8 elements; the transposed
+// writer spreads each atom lane k to its own output plane at
+// DST_SURF_STRIDE=16 bytes, so the result is [W][C][H] with H=8 lanes
+// contiguous: a row-group transpose of an 8 x (8w) normal chunk into the
+// 8-channel feature plane layout.
+RawTask make_hw_channel_transpose_task(std::uint32_t src, std::uint32_t dst,
+                                       std::uint32_t w) {
+    if (w == 0u || w > 1024u) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 DPU channel transpose geometry is out of range");
+    }
+    const std::uint32_t lanes = 8u * w - 1u;
+    const std::uint32_t notch_pair = lanes | (lanes << 16);
+    const std::uint64_t surf_notch64 = 16u * w * 7u;
+    RawTask task;
+    task.op_idx = 2u;
+    task.enable_mask = 0x18u;
+    task.int_mask = 0x300u;
+    task.int_clear = 0x1ffffu;
+    task.op_enable = 0x18u;
+    std::vector<std::uint64_t>& body = task.body;
+    body.reserve(72);
+    auto d = [&](std::uint32_t reg, std::uint32_t value) {
+        body.push_back(encode_register(kTargetDpu, reg, value));
+    };
+    auto r = [&](std::uint32_t reg, std::uint32_t value) {
+        body.push_back(encode_register(kTargetDpuRdma, reg, value));
+    };
+    d(0x4004, 0xeu);
+    r(0x5004, 0xeu);
+    d(0x400c, ((8u * w) << 9) | 0x1e5u);
+    d(0x4010, 0x24000001u);
+    d(0x4014, 0u);
+    d(0x4020, dst);
+    d(0x4024, 16u);
+    d(0x4030, 0u);
+    d(0x4034, 7u);
+    d(0x4038, notch_pair);
+    d(0x403c, notch_pair);
+    d(0x4040, 0x53u);
+    d(0x4044, 0u);
+    d(0x4048, 0u);
+    d(0x404c, 0u);
+    d(0x4050, 0x080007feu);
+    d(0x4054, 0u);
+    d(0x4058, (1u << 27) | ((w - 1u) << 16) | lanes);
+    d(0x405c, 0u);
+    d(0x4060, 0x53u);
+    d(0x4064, 0u);
+    d(0x4068, 0u);
+    d(0x406c, 0u);
+    d(0x4070, 0x383u);
+    d(0x4074, 0u);
+    d(0x4078, 1u);
+    d(0x407c, 0u);
+    d(0x4080, 0u);
+    d(0x4084, 1u);
+    d(0x4088, 0u);
+    for (std::uint32_t reg = 0x4090; reg <= 0x40acu; reg += 4u) {
+        d(reg, 0u);
+    }
+    d(0x40c0, 128u);
+    d(0x40c4, 0u);
+    for (std::uint32_t reg = 0x4100; reg <= 0x412cu; reg += 4u) {
+        d(reg, 0u);
+    }
+    r(0x500c, 0u);
+    r(0x5010, 7u);
+    r(0x5014, lanes);
+    r(0x5018, src);
+    r(0x501c, 0u);
+    r(0x5020, 0u);
+    r(0x5028, 0u);
+    r(0x502c, 0u);
+    r(0x5034, 1u);
+    r(0x5038, 0u);
+    r(0x5040, 0u);
+    r(0x5044, 0xf821u);
+    r(0x5048, (w - 1u) << 19);
+    r(0x504c, static_cast<std::uint32_t>(-static_cast<std::int64_t>(surf_notch64)));
+    r(0x5064, 0u);
+    r(0x5068, 0x01010101u);
+    r(0x506c, 0u);
+    return task;
+}
+
 void append_contiguous_copy(Program& program, std::uint32_t src,
                             std::uint32_t dst, std::uint32_t elements) {
     // One 1x1 "feature" pixel with `elements` FP16 channels.
@@ -447,6 +534,43 @@ void encode_feature_transpose(Program& program, const FeatureTransposeJob& job) 
     if (!state || !state->device) {
         throw Error(ErrorCode::InvalidState,
                     "RK3588 feature transpose has no device context");
+    }
+
+    // Large transposes: F2N into a contiguous [T][C] normal, then one
+    // hardware perm [0,2,3,1] task per 8 output-channel group writes the
+    // feature [T][C] plane layout directly, avoiding the generic native-B
+    // pack and the C*C*T identity MatMul.
+    if (job.c >= 256u && job.c % 8u == 0u && job.t % 8u == 0u) {
+        const std::uint64_t normal_bytes =
+            static_cast<std::uint64_t>(job.c) * job.t * 2u;
+        Buffer normal = DeviceAccess::allocate(state->device, normal_bytes, 0);
+        ProgramAccess::retain(program, normal);
+        LayoutTransformJob f2n;
+        f2n.feature = job.input;
+        f2n.normal = &normal;
+        f2n.c = job.c;
+        f2n.t = job.t;
+        f2n.normal_row_stride = job.c;
+        f2n.direction = LayoutTransformDirection::FeatureToNormal;
+        encode_layout_transform(program, f2n);
+        const std::uint64_t nbase = checked_base(normal, "layout normal");
+        const std::uint32_t w = job.c / 8u;
+        const std::uint32_t groups = job.t / 8u;
+        std::unique_ptr<ParallelScope> parallel;
+        if (groups > 1u && ProgramAccess::can_begin_parallel(program)) {
+            parallel = std::make_unique<ParallelScope>(program);
+        }
+        for (std::uint32_t g = 0; g < groups; ++g) {
+            const std::uint64_t src =
+                nbase + static_cast<std::uint64_t>(g) * 8u * job.c * 2u;
+            const std::uint64_t dst =
+                obase + static_cast<std::uint64_t>(g) * job.c * 16u;
+            RawTask task = make_hw_channel_transpose_task(
+                static_cast<std::uint32_t>(src),
+                static_cast<std::uint32_t>(dst), w);
+            ProgramAccess::append(program, std::move(task));
+        }
+        return;
     }
 
     // Fast path: feature [C][T] -> normal [T][C] -> native B [T][C] ->
