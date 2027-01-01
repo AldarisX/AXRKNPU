@@ -176,7 +176,8 @@
   Mul 等）强制标记 0；Add 的两个输入不能同时带偏移（会变成 2×offset，规划器
   直接拒绝）；每个小的 Add 约束分量求最优标记（当前各模型分量最多 5 个变量），
   以移除的转换元素数最大为目标。跳过量化、输入通道分块、fused add；compact
-  C=3 stem 仅在输出通道 ≤16 时用 Q9 mid 表启用（见下条），layer 1 保持两段式。
+  C=3 stem 仅在预激活上界不超过 126 时用 Q9 mid 表启用（见下条），layer 1
+  保持两段式。
   顶层 layer 输出（索引 >=2）以及窄 compact C3 layer 0 也可以携带偏移，`get()`
   在外部读回（graph/layer 输出、--dump-node、--dump-layers）时统一减去 0.3125，
   因此读出仍为逻辑值；graph outputs 和 layer 1 强制保持普通值，因为 me=10 的
@@ -213,17 +214,21 @@
   0/256 mismatch，最大误差 0.00098；`c3_direct_mid`（compact 64×64×3→16）
   为 0/65536 mismatch，最大误差 0.0029。host API 在 bias 上自动加内部平移；
   raw compact API 仍要求调用方加 `Device::conv_silu_bias_shift()`。
-  yolo 仅对输出通道 ≤16 的 compact C=3 stem（layer 0）启用 mid 表 direct：
-  yolo11n/yolo26n/yolov8n/best；12 张测试图上 layer 0 实测最大分别为
-  70.5/77.5/59.7/86.0，均低于 128。32 通道 stem（yolo11s/yolo26s/yolov8s）
-  保持两段式：12 张图上 yolo26s 的 layer 0 实测最大达 140，会超过 128，且
-  Q9 直接量化误差在这些模型上传播后 rms 变差。启用后 7 模型统计（rms/maxdiff）：
-  best 0.01148/0.1252、yolo11n 0.04781/1.08、yolo11s 0.01713/0.4969、
-  yolo26n 0.03290/0.6747、yolo26s 0.04927/1.143、yolov8n 0.01914/0.4615、
-  yolov8s 0.01711/0.6268；整体 rms 均值从 0.02908 降到 0.02783。
-  带降温 3 轮正反配对（相对 round59）：yolo11n 1.037×/0.966×、
-  yolo26n 1.032×/0.977×、yolov8n 1.035×/0.965×、best 1.036×/0.961×，
-  约快 3%～4%；无 stem 改动的 yolo11s/yolo26s/yolov8s 不变。
+  yolo 对 compact C=3 stem（layer 0）是否启用 mid 表 direct 由**模型权重的
+  最坏情况上界**决定：模型输入已归一化到 [0,1]，因此每个输出通道的预激活
+  最大值不超过 `bias + sum(正的输入权重)`；只有全通道上界 ≤126（给 Q9 的
+  约 128 上限留出 offset 与舍入余量）时才走 direct。实测上界：yolo11n 88.7、
+  yolo26n 94.2、yolov8n 72.3、yolov8s 124.8、best 104.3（启用）；
+  yolo11s 231.2、yolo26s 653.1（保持两段式）。这是对任意合法归一化输入的
+  保证，而不是按测试图或通道数挑选。12 张测试图上已启用模型 layer 0 实测
+  最大分别为 70.5/77.5/59.7/70.8/86.0，同样低于 128。启用后 7 模型统计
+  （rms/maxdiff）：best 0.01148/0.1252、yolo11n 0.04781/1.08、
+  yolo11s 0.01713/0.4969、yolo26n 0.03290/0.6747、yolo26s 0.04927/1.143、
+  yolov8n 0.01914/0.4615、yolov8s 0.01914/0.8143；整体 rms 均值从 0.02908
+  降到 0.02812。带降温 3 轮正反配对（相对 round59/round60）：yolo11n
+  1.037×/0.966×、yolo26n 1.032×/0.977×、yolov8n 1.035×/0.965×、best
+  1.036×/0.961×、yolov8s 1.028×/0.961×，约快 3%～4%；上界不满足的
+  yolo11s/yolo26s 不变。
 - RK3588 compact C=3 direct-offset SiLU（`conv2d_compact_c3`，实机验证）：
   `encode_conv_compact_c3_public` 现在接受 `silu_direct_offset` /
   `silu_direct_wide`，沿用 dense direct 的 DPU 格式与 LUT 配置。原始
