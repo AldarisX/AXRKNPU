@@ -49,6 +49,10 @@ struct Conv2dJob {
     // Use the wide-range direct LUT (Q8, outputs up to ~256) instead of the
     // default Q10 table (outputs up to ~64). Requires silu_direct_offset.
     bool silu_direct_wide = false;
+    // Use the mid-range direct LUT (Q9, outputs up to ~128) instead of the
+    // default Q10 table. Requires silu_direct_offset; mutually exclusive with
+    // silu_direct_wide.
+    bool silu_direct_mid = false;
     float input_offset = 0.0f;  // constant offset carried by every input channel
     FeatureLayout input_layout = FeatureLayout::Compact;
     // First-layer compact C=3 path: input is NHWC FP16 with rows stored as

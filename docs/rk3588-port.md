@@ -175,12 +175,14 @@
   补偿和 `PAD_CON1` padding 抵消。非偏移保持算子（attention/MatMul/Softmax/
   Mul 等）强制标记 0；Add 的两个输入不能同时带偏移（会变成 2×offset，规划器
   直接拒绝）；每个小的 Add 约束分量求最优标记（当前各模型分量最多 5 个变量），
-  以移除的转换元素数最大为目标。跳过 compact C3、量化、输入通道分块、fused add。
-  顶层 layer 输出（索引 >=2）也可以携带偏移，`get()` 在外部读回（graph/layer
-  输出、--dump-node、--dump-layers）时统一减去 0.3125，因此读出仍为逻辑值；
-  graph outputs 和最早的 layer 0/1 强制保持普通值，因为 me=10 的 direct LUT
-  输出在约 63.7（加 offset 前约 64）饱和，而早期高层激活实测最高可达约 198
-  （layer 2 以后在测试图上均低于 21）。启用数（producers/consumers）：
+  以移除的转换元素数最大为目标。跳过量化、输入通道分块、fused add；compact
+  C=3 stem 仅在输出通道 ≤16 时用 Q9 mid 表启用（见下条），layer 1 保持两段式。
+  顶层 layer 输出（索引 >=2）以及窄 compact C3 layer 0 也可以携带偏移，`get()`
+  在外部读回（graph/layer 输出、--dump-node、--dump-layers）时统一减去 0.3125，
+  因此读出仍为逻辑值；graph outputs 和 layer 1 强制保持普通值，因为 me=10 的
+  direct LUT 输出在约 63.7（加 offset 前约 64）饱和，而宽 stem/layer 1 激活
+  实测最高可达约 140/198（layer 2 以后在测试图上均低于 21）。启用数
+  （producers/consumers）：
   best 48/59、yolo11n 64/82、yolo11s 64/82、yolo26n 71/94、yolo26s 71/94、
   yolov8n 49/60、yolov8s 49/60。`YOLO_RKNPU_DIRECT_SILU=0` 可整体关闭。
   代价是零点附近 FP16 量化分辨率（约 2^-12）：7 模型 CPU 对比总体 rms 由
@@ -203,6 +205,25 @@
   0.037→0.048、yolov8n 0.021→0.025；yolo11n/yolov8s/best 反而略好），
   相对 round53 的配对基准只快约 1%～3%，因此没有开启；该能力保留为
   API 供更大动态范围的场景选择使用。
+- RK3588 中范围 direct-offset LUT（`Conv2dAttrs::silu_direct_mid`，Q9，
+  第 60 轮，实机验证）：在默认 Q10（~64）与宽表 Q8（~256）之间增加 Q9 表
+  `kSiluDirectMidLut`（LO 表存 `(SiLU+0.3125)*512`，LE 表存 `0.3125*512`，
+  `OUT_CVT MINUS_EXP=9`，LO 溢出斜率 shift=1 即 `0x20`，输出上限约 128）。
+  `raw_direct_offset_mid`（偏置 0..150，150 时按预期饱和到 128）为
+  0/256 mismatch，最大误差 0.00098；`c3_direct_mid`（compact 64×64×3→16）
+  为 0/65536 mismatch，最大误差 0.0029。host API 在 bias 上自动加内部平移；
+  raw compact API 仍要求调用方加 `Device::conv_silu_bias_shift()`。
+  yolo 仅对输出通道 ≤16 的 compact C=3 stem（layer 0）启用 mid 表 direct：
+  yolo11n/yolo26n/yolov8n/best；12 张测试图上 layer 0 实测最大分别为
+  70.5/77.5/59.7/86.0，均低于 128。32 通道 stem（yolo11s/yolo26s/yolov8s）
+  保持两段式：12 张图上 yolo26s 的 layer 0 实测最大达 140，会超过 128，且
+  Q9 直接量化误差在这些模型上传播后 rms 变差。启用后 7 模型统计（rms/maxdiff）：
+  best 0.01148/0.1252、yolo11n 0.04781/1.08、yolo11s 0.01713/0.4969、
+  yolo26n 0.03290/0.6747、yolo26s 0.04927/1.143、yolov8n 0.01914/0.4615、
+  yolov8s 0.01711/0.6268；整体 rms 均值从 0.02908 降到 0.02783。
+  带降温 3 轮正反配对（相对 round59）：yolo11n 1.037×/0.966×、
+  yolo26n 1.032×/0.977×、yolov8n 1.035×/0.965×、best 1.036×/0.961×，
+  约快 3%～4%；无 stem 改动的 yolo11s/yolo26s/yolov8s 不变。
 - RK3588 compact C=3 direct-offset SiLU（`conv2d_compact_c3`，实机验证）：
   `encode_conv_compact_c3_public` 现在接受 `silu_direct_offset` /
   `silu_direct_wide`，沿用 dense direct 的 DPU 格式与 LUT 配置。原始
@@ -546,8 +567,9 @@ ctest --test-dir build --output-on-failure
   `raw_direct_offset_cv32pair`、`raw_direct_offset_dwchain`、
   `raw_direct_offset_dwdirect` 等两层至四层补偿链；覆盖 padding、
   input_offset、depthwise、256→256 通道 tile，全部 0 mismatch（最大误差约
-  0.003）。另新增 `raw_direct_offset_wide`（宽表 0..300 偏置扫描）以及
-  compact C=3 direct 的 `c3_direct_s2`、`c3_direct_banded`。新增
+  0.003）。另新增 `raw_direct_offset_wide`（宽表 0..300 偏置扫描）、
+  `raw_direct_offset_mid`（Q9 表 0..150 偏置扫描），以及 compact C=3 direct 的
+  `c3_direct_s2`、`c3_direct_banded`、`c3_direct_mid`（Q9）。新增
   `batch_silu`（320×320×16→32 k3s2，15 band/3 lane 的分组转换路径）以及
   `raw_direct_offset_add_chain`（direct+normal 经 Add 后接
   padded SiLU conv）与 `raw_direct_offset_pool_concat`（direct 经 MaxPool

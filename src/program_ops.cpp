@@ -324,8 +324,17 @@ void encode_conv_compact_c3_public(Program& program, const Buffer& input,
         throw Error(ErrorCode::InvalidArgument,
                     "wide direct-offset SiLU requires silu_direct_offset=true");
     }
+    if (attrs.silu_direct_mid && !attrs.silu_direct_offset) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "mid direct-offset SiLU requires silu_direct_offset=true");
+    }
+    if (attrs.silu_direct_mid && attrs.silu_direct_wide) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "mid and wide direct-offset SiLU LUTs are mutually exclusive");
+    }
     job.silu_direct_offset = attrs.silu_direct_offset;
     job.silu_direct_wide = attrs.silu_direct_offset && attrs.silu_direct_wide;
+    job.silu_direct_mid = attrs.silu_direct_offset && attrs.silu_direct_mid;
     architecture_of(program).encode_conv2d(program, job);
 }
 
@@ -866,6 +875,14 @@ void encode_conv_host_public(Program& program, const Tensor& input,
         throw Error(ErrorCode::InvalidArgument,
                     "wide direct-offset SiLU requires silu_direct_offset=true");
     }
+    if (attrs.silu_direct_mid && !direct_silu) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "mid direct-offset SiLU requires silu_direct_offset=true");
+    }
+    if (attrs.silu_direct_mid && attrs.silu_direct_wide) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "mid and wide direct-offset SiLU LUTs are mutually exclusive");
+    }
     arch::Conv2dJob plan_job;
     plan_job.h = dims.in.h;
     plan_job.w = dims.in.w;
@@ -955,6 +972,8 @@ void encode_conv_host_public(Program& program, const Tensor& input,
         job.silu_direct_offset = activation_silu && direct_silu;
         job.silu_direct_wide = activation_silu && direct_silu &&
                                attrs.silu_direct_wide;
+        job.silu_direct_mid = activation_silu && direct_silu &&
+                              attrs.silu_direct_mid;
         job.input_offset = attrs.input_offset;
         job.input_layout = FeatureLayout::Aligned;
         job.compact_c3 = false;

@@ -64,6 +64,11 @@ struct Conv2dAttrs {
     // for early layers whose activations can exceed the default ~64 ceiling.
     // Requires silu_direct_offset=true.
     bool silu_direct_wide = false;
+    // Use the mid-range Q9 direct LUT (output range ~±128, 2x coarser steps)
+    // for compact C=3 stems whose activations exceed ~64 but stay below 128.
+    // Requires silu_direct_offset=true; mutually exclusive with
+    // silu_direct_wide.
+    bool silu_direct_mid = false;
     // The input feature carries a constant offset (for example
     // kSiluDirectOutputOffset from a silu_direct_offset producer). The
     // convolution pads with this value so a constant bias correction is exact
