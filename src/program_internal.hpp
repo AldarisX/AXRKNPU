@@ -42,6 +42,24 @@ struct TaskBatch {
     std::vector<TaskBatchLane> lanes;
 };
 
+struct CoreRange {
+    std::uint32_t start = 0;
+    std::uint32_t count = 0;
+};
+
+struct JobSlice {
+    std::vector<std::size_t> order;  // indices into ProgramState::tasks
+    std::vector<CoreRange> ranges;   // one entry per used core
+    std::uint32_t core_mask = 1;
+    // Precomputed chain-tail markers used while building the PC tail words.
+    std::vector<std::uint8_t> range_last;
+};
+
+struct SliceLayout {
+    std::vector<std::uint64_t> chunk_offsets;
+    std::uint64_t command_bytes = 0;
+};
+
 struct ProgramState {
     std::shared_ptr<DeviceState> device;
     std::vector<RawTask> tasks;
@@ -60,6 +78,11 @@ struct ProgramState {
     // every submit because the driver may update their status fields.
     std::uint64_t generation = 0;       // bumped by append/clear/core-limit
     std::uint64_t cached_generation = ~std::uint64_t{0};
+    // The task list and its parallel groups are immutable once lowering
+    // finishes, so repeated submits reuse the slice plan and layouts.
+    std::uint64_t cached_plan_generation = ~std::uint64_t{0};
+    std::vector<JobSlice> cached_plan;
+    std::vector<SliceLayout> cached_plan_layouts;
     struct CachedSlice {
         Buffer commands;
         Buffer descriptors;

@@ -21,7 +21,10 @@ namespace rknpu {
 
 namespace {
 
+using detail::CoreRange;
+using detail::JobSlice;
 using detail::ProgramState;
+using detail::SliceLayout;
 using detail::TaskBatch;
 using detail::TaskBatchLane;
 using detail::RawTask;
@@ -268,235 +271,240 @@ void Program::submit() {
     // independent tasks may be spread over several cores. A parallel group
     // with fewer than two tasks is folded into the serial work. Every job is
     // separated by an ioctl barrier, so dependent operators stay ordered.
-    struct CoreRange {
-        std::uint32_t start = 0;
-        std::uint32_t count = 0;
-    };
-    struct JobSlice {
-        std::vector<std::size_t> order;  // indices into state_->tasks
-        std::vector<CoreRange> ranges;   // one entry per used core
-        std::uint32_t core_mask = 1;
-    };
-
-    std::vector<JobSlice> slices;
-    const std::size_t task_count = state_->tasks.size();
-    if (max_cores <= 1) {
-        JobSlice slice;
-        slice.order.reserve(task_count);
-        for (std::size_t i = 0; i < task_count; ++i) slice.order.push_back(i);
-        slice.ranges.push_back(CoreRange{0, static_cast<std::uint32_t>(task_count)});
-        slice.core_mask = profile.default_core_mask;
-        slices.push_back(std::move(slice));
-    } else {
-        std::map<std::uint32_t, std::uint32_t> group_sizes;
-        for (const RawTask& task : state_->tasks) {
-            if (task.parallel_group != 0) ++group_sizes[task.parallel_group];
-        }
-        auto is_parallel = [&](std::size_t index) {
-            const std::uint32_t group = state_->tasks[index].parallel_group;
-            if (group == 0) return false;
-            const auto it = group_sizes.find(group);
-            return it != group_sizes.end() && it->second >= 2u;
-        };
-        auto build_range_slices = [&](std::size_t begin,
-                                      std::size_t end) {
-            std::vector<JobSlice> result;
-            std::size_t i = begin;
-            while (i < end) {
-                if (!is_parallel(i)) {
+    const bool plan_cached =
+        state_->cached_plan_generation == state_->generation &&
+        !state_->cached_plan.empty();
+    std::vector<JobSlice> built_slices;
+    std::vector<SliceLayout> built_layouts;
+    if (!plan_cached) {
+        const std::size_t task_count = state_->tasks.size();
+        if (max_cores <= 1) {
+            JobSlice slice;
+            slice.order.reserve(task_count);
+            for (std::size_t i = 0; i < task_count; ++i) slice.order.push_back(i);
+            slice.ranges.push_back(CoreRange{0, static_cast<std::uint32_t>(task_count)});
+            slice.core_mask = profile.default_core_mask;
+            built_slices.push_back(std::move(slice));
+        } else {
+            std::map<std::uint32_t, std::uint32_t> group_sizes;
+            for (const RawTask& task : state_->tasks) {
+                if (task.parallel_group != 0) ++group_sizes[task.parallel_group];
+            }
+            auto is_parallel = [&](std::size_t index) {
+                const std::uint32_t group = state_->tasks[index].parallel_group;
+                if (group == 0) return false;
+                const auto it = group_sizes.find(group);
+                return it != group_sizes.end() && it->second >= 2u;
+            };
+            auto build_range_slices = [&](std::size_t begin,
+                                          std::size_t end) {
+                std::vector<JobSlice> result;
+                std::size_t i = begin;
+                while (i < end) {
+                    if (!is_parallel(i)) {
+                        std::size_t j = i;
+                        while (j < end && !is_parallel(j)) ++j;
+                        JobSlice slice;
+                        for (std::size_t k = i; k < j; ++k) slice.order.push_back(k);
+                        slice.ranges.push_back(
+                            CoreRange{0, static_cast<std::uint32_t>(j - i)});
+                        slice.core_mask = profile.default_core_mask;
+                        result.push_back(std::move(slice));
+                        i = j;
+                        continue;
+                    }
+                    const std::uint32_t group =
+                        state_->tasks[i].parallel_group;
                     std::size_t j = i;
-                    while (j < end && !is_parallel(j)) ++j;
+                    while (j < end &&
+                           state_->tasks[j].parallel_group == group) {
+                        ++j;
+                    }
+                    const std::size_t count = j - i;
+                    const std::uint32_t cores = static_cast<std::uint32_t>(
+                        std::min<std::size_t>(max_cores, count));
                     JobSlice slice;
-                    for (std::size_t k = i; k < j; ++k) slice.order.push_back(k);
-                    slice.ranges.push_back(
-                        CoreRange{0, static_cast<std::uint32_t>(j - i)});
-                    slice.core_mask = profile.default_core_mask;
+                    slice.order.resize(count);
+                    std::uint32_t position = 0;
+                    for (std::uint32_t core = 0; core < cores; ++core) {
+                        const std::uint32_t range_begin = position;
+                        for (std::size_t t = core; t < count; t += cores) {
+                            slice.order[position++] = i + t;
+                        }
+                        slice.ranges.push_back(
+                            CoreRange{range_begin, position - range_begin});
+                    }
+                    slice.core_mask = (std::uint32_t{1} << cores) - 1u;
                     result.push_back(std::move(slice));
                     i = j;
-                    continue;
                 }
-                const std::uint32_t group =
-                    state_->tasks[i].parallel_group;
-                std::size_t j = i;
-                while (j < end &&
-                       state_->tasks[j].parallel_group == group) {
-                    ++j;
-                }
-                const std::size_t count = j - i;
-                const std::uint32_t cores = static_cast<std::uint32_t>(
-                    std::min<std::size_t>(max_cores, count));
-                JobSlice slice;
-                slice.order.resize(count);
-                std::uint32_t position = 0;
-                for (std::uint32_t core = 0; core < cores; ++core) {
-                    const std::uint32_t range_begin = position;
-                    for (std::size_t t = core; t < count; t += cores) {
-                        slice.order[position++] = i + t;
-                    }
-                    slice.ranges.push_back(
-                        CoreRange{range_begin, position - range_begin});
-                }
-                slice.core_mask = (std::uint32_t{1} << cores) - 1u;
-                result.push_back(std::move(slice));
-                i = j;
-            }
-            return result;
-        };
+                return result;
+            };
 
-        // Merge the corresponding slices of independent lanes in one parallel
-        // batch. Each core runs the first lane's chain for that slice, then
-        // the second lane's chain, and so on; a single barrier ends the merged
-        // slice. Lanes are only merged when their slice structure matches.
-        auto append_batch = [&](const TaskBatch& batch) {
-            std::vector<std::vector<JobSlice>> lanes;
-            lanes.reserve(batch.lanes.size());
-            for (const TaskBatchLane& lane : batch.lanes) {
-                if (lane.end <= lane.begin) return false;
-                lanes.push_back(build_range_slices(lane.begin, lane.end));
-                if (lanes.back().empty()) return false;
-            }
-            std::size_t max_slices = 0;
-            for (const auto& lane_slices : lanes)
-                max_slices = std::max(max_slices, lane_slices.size());
-            for (std::size_t k = 0; k < max_slices; ++k) {
-                std::vector<std::size_t> participants;
-                for (std::size_t l = 0; l < lanes.size(); ++l) {
-                    if (k < lanes[l].size()) participants.push_back(l);
+            // Merge the corresponding slices of independent lanes in one parallel
+            // batch. Each core runs the first lane's chain for that slice, then
+            // the second lane's chain, and so on; a single barrier ends the merged
+            // slice. Lanes are only merged when their slice structure matches.
+            auto append_batch = [&](const TaskBatch& batch) {
+                std::vector<std::vector<JobSlice>> lanes;
+                lanes.reserve(batch.lanes.size());
+                for (const TaskBatchLane& lane : batch.lanes) {
+                    if (lane.end <= lane.begin) return false;
+                    lanes.push_back(build_range_slices(lane.begin, lane.end));
+                    if (lanes.back().empty()) return false;
                 }
-                bool merge = participants.size() >= 2u;
-                // A PPU task at the end of a lane's slice needs the driver
-                // cleanup reset; keep such slices unmerged so every required
-                // reset still follows its slice.
-                for (std::size_t l : participants) {
-                    if (state_->tasks[lanes[l][k].order.back()]
-                            .reset_after_submit) {
-                        merge = false;
+                std::size_t max_slices = 0;
+                for (const auto& lane_slices : lanes)
+                    max_slices = std::max(max_slices, lane_slices.size());
+                for (std::size_t k = 0; k < max_slices; ++k) {
+                    std::vector<std::size_t> participants;
+                    for (std::size_t l = 0; l < lanes.size(); ++l) {
+                        if (k < lanes[l].size()) participants.push_back(l);
                     }
-                }
-                if (!merge) {
+                    bool merge = participants.size() >= 2u;
+                    // A PPU task at the end of a lane's slice needs the driver
+                    // cleanup reset; keep such slices unmerged so every required
+                    // reset still follows its slice.
                     for (std::size_t l : participants) {
-                        slices.push_back(std::move(lanes[l][k]));
-                    }
-                    continue;
-                }
-                // Each lane slice is a set of per-core task chains.  Chains
-                // from independent lanes are themselves independent, so
-                // redistribute whole chains over the cores instead of
-                // concatenating lane 0's chain onto core 0 with lane 1's:
-                // that spreads serial lanes across cores and balances lanes
-                // with differing core counts.  Chains stay intact inside a
-                // core, preserving per-core ordering and LUT reloads.
-                struct ChainRef {
-                    const JobSlice* slice = nullptr;
-                    const CoreRange* range = nullptr;
-                };
-                std::vector<ChainRef> chains;
-                std::size_t total = 0;
-                for (std::size_t l : participants) {
-                    const JobSlice& lane_slice = lanes[l][k];
-                    for (const CoreRange& range : lane_slice.ranges) {
-                        chains.push_back(ChainRef{&lane_slice, &range});
-                        total += range.count;
-                    }
-                }
-                const std::size_t cores = std::min<std::size_t>(
-                    max_cores, std::max<std::size_t>(1u, chains.size()));
-                // Greedy longest-chain-first assignment balances unequal
-                // chains (for example a serial multi-task sub-chain next to
-                // single-task parallel lanes) much better than round-robin,
-                // while every chain keeps its internal task order and LUT
-                // reloads unchanged. Chains in one slice are independent.
-                std::vector<std::size_t> chain_order(chains.size());
-                for (std::size_t i = 0; i < chains.size(); ++i)
-                    chain_order[i] = i;
-                std::stable_sort(chain_order.begin(), chain_order.end(),
-                                 [&](std::size_t a, std::size_t b) {
-                                     return chains[a].range->count >
-                                            chains[b].range->count;
-                                 });
-                std::vector<std::vector<std::size_t>> assigned(cores);
-                std::vector<std::size_t> load(cores, 0u);
-                for (std::size_t ci : chain_order) {
-                    std::size_t best = 0;
-                    for (std::size_t core = 1; core < cores; ++core)
-                        if (load[core] < load[best]) best = core;
-                    assigned[best].push_back(ci);
-                    load[best] += chains[ci].range->count;
-                }
-                JobSlice merged;
-                merged.order.reserve(total);
-                for (std::size_t core = 0; core < cores; ++core) {
-                    const std::uint32_t merged_begin =
-                        static_cast<std::uint32_t>(merged.order.size());
-                    for (std::size_t ci : assigned[core]) {
-                        const ChainRef& chain = chains[ci];
-                        for (std::uint32_t q = 0; q < chain.range->count; ++q) {
-                            merged.order.push_back(
-                                chain.slice->order[chain.range->start + q]);
+                        if (state_->tasks[lanes[l][k].order.back()]
+                                .reset_after_submit) {
+                            merge = false;
                         }
                     }
-                    merged.ranges.push_back(CoreRange{
-                        merged_begin,
-                        static_cast<std::uint32_t>(
-                            merged.order.size() - merged_begin)});
+                    if (!merge) {
+                        for (std::size_t l : participants) {
+                            built_slices.push_back(std::move(lanes[l][k]));
+                        }
+                        continue;
+                    }
+                    // Each lane slice is a set of per-core task chains.  Chains
+                    // from independent lanes are themselves independent, so
+                    // redistribute whole chains over the cores instead of
+                    // concatenating lane 0's chain onto core 0 with lane 1's:
+                    // that spreads serial lanes across cores and balances lanes
+                    // with differing core counts.  Chains stay intact inside a
+                    // core, preserving per-core ordering and LUT reloads.
+                    struct ChainRef {
+                        const JobSlice* slice = nullptr;
+                        const CoreRange* range = nullptr;
+                    };
+                    std::vector<ChainRef> chains;
+                    std::size_t total = 0;
+                    for (std::size_t l : participants) {
+                        const JobSlice& lane_slice = lanes[l][k];
+                        for (const CoreRange& range : lane_slice.ranges) {
+                            chains.push_back(ChainRef{&lane_slice, &range});
+                            total += range.count;
+                        }
+                    }
+                    const std::size_t cores = std::min<std::size_t>(
+                        max_cores, std::max<std::size_t>(1u, chains.size()));
+                    // Greedy longest-chain-first assignment balances unequal
+                    // chains (for example a serial multi-task sub-chain next to
+                    // single-task parallel lanes) much better than round-robin,
+                    // while every chain keeps its internal task order and LUT
+                    // reloads unchanged. Chains in one slice are independent.
+                    std::vector<std::size_t> chain_order(chains.size());
+                    for (std::size_t i = 0; i < chains.size(); ++i)
+                        chain_order[i] = i;
+                    std::stable_sort(chain_order.begin(), chain_order.end(),
+                                     [&](std::size_t a, std::size_t b) {
+                                         return chains[a].range->count >
+                                                chains[b].range->count;
+                                     });
+                    std::vector<std::vector<std::size_t>> assigned(cores);
+                    std::vector<std::size_t> load(cores, 0u);
+                    for (std::size_t ci : chain_order) {
+                        std::size_t best = 0;
+                        for (std::size_t core = 1; core < cores; ++core)
+                            if (load[core] < load[best]) best = core;
+                        assigned[best].push_back(ci);
+                        load[best] += chains[ci].range->count;
+                    }
+                    JobSlice merged;
+                    merged.order.reserve(total);
+                    for (std::size_t core = 0; core < cores; ++core) {
+                        const std::uint32_t merged_begin =
+                            static_cast<std::uint32_t>(merged.order.size());
+                        for (std::size_t ci : assigned[core]) {
+                            const ChainRef& chain = chains[ci];
+                            for (std::uint32_t q = 0; q < chain.range->count; ++q) {
+                                merged.order.push_back(
+                                    chain.slice->order[chain.range->start + q]);
+                            }
+                        }
+                        merged.ranges.push_back(CoreRange{
+                            merged_begin,
+                            static_cast<std::uint32_t>(
+                                merged.order.size() - merged_begin)});
+                    }
+                    merged.core_mask =
+                        cores <= 1u
+                            ? profile.default_core_mask
+                            : ((std::uint32_t{1} << cores) - 1u);
+                    built_slices.push_back(std::move(merged));
                 }
-                merged.core_mask =
-                    cores <= 1u
-                        ? profile.default_core_mask
-                        : ((std::uint32_t{1} << cores) - 1u);
-                slices.push_back(std::move(merged));
-            }
-            return true;
-        };
+                return true;
+            };
 
-        std::size_t pos = 0;
-        std::size_t batch_index = 0;
-        while (pos < task_count) {
-            if (batch_index < state_->batches.size() &&
-                state_->batches[batch_index].begin == pos) {
-                const TaskBatch& batch = state_->batches[batch_index++];
-                if (append_batch(batch)) {
-                    pos = batch.end;
-                    continue;
+            std::size_t pos = 0;
+            std::size_t batch_index = 0;
+            while (pos < task_count) {
+                if (batch_index < state_->batches.size() &&
+                    state_->batches[batch_index].begin == pos) {
+                    const TaskBatch& batch = state_->batches[batch_index++];
+                    if (append_batch(batch)) {
+                        pos = batch.end;
+                        continue;
+                    }
                 }
+                std::size_t limit =
+                    batch_index < state_->batches.size()
+                        ? state_->batches[batch_index].begin
+                        : task_count;
+                if (limit <= pos) limit = task_count;
+                auto range_slices = build_range_slices(pos, limit);
+                for (JobSlice& slice : range_slices) {
+                    built_slices.push_back(std::move(slice));
+                }
+                pos = limit;
             }
-            std::size_t limit =
-                batch_index < state_->batches.size()
-                    ? state_->batches[batch_index].begin
-                    : task_count;
-            if (limit <= pos) limit = task_count;
-            auto range_slices = build_range_slices(pos, limit);
-            for (JobSlice& slice : range_slices) {
-                slices.push_back(std::move(slice));
-            }
-            pos = limit;
         }
-    }
 
-    struct SliceLayout {
-        std::vector<std::uint64_t> chunk_offsets;
-        std::uint64_t command_bytes = 0;
-    };
-    std::vector<SliceLayout> layouts(slices.size());
-    for (std::size_t si = 0; si < slices.size(); ++si) {
-        const JobSlice& slice = slices[si];
-        const std::size_t count = slice.order.size();
-        layouts[si].chunk_offsets.resize(count);
-        std::uint64_t command_bytes = 0;
-        for (std::size_t pos = 0; pos < count; ++pos) {
-            layouts[si].chunk_offsets[pos] = command_bytes;
-            command_bytes += align_up(
-                task_word_size(state_->tasks[slice.order[pos]]) *
-                    sizeof(std::uint64_t),
-                pc.chunk_alignment);
+        std::vector<SliceLayout> built_layouts(built_slices.size());
+        for (std::size_t si = 0; si < built_slices.size(); ++si) {
+            const JobSlice& slice = built_slices[si];
+            const std::size_t count = slice.order.size();
+            built_layouts[si].chunk_offsets.resize(count);
+            std::uint64_t command_bytes = 0;
+            for (std::size_t pos = 0; pos < count; ++pos) {
+                built_layouts[si].chunk_offsets[pos] = command_bytes;
+                command_bytes += align_up(
+                    task_word_size(state_->tasks[slice.order[pos]]) *
+                        sizeof(std::uint64_t),
+                    pc.chunk_alignment);
+            }
+            if (command_bytes == 0 ||
+                command_bytes > std::numeric_limits<std::uint32_t>::max()) {
+                throw Error(ErrorCode::Unsupported,
+                            "program command stream is too large");
+            }
+            built_layouts[si].command_bytes = command_bytes;
         }
-        if (command_bytes == 0 ||
-            command_bytes > std::numeric_limits<std::uint32_t>::max()) {
-            throw Error(ErrorCode::Unsupported,
-                        "program command stream is too large");
+
+        for (JobSlice& slice : built_slices) {
+            slice.range_last.assign(slice.order.size(), 0);
+            for (const CoreRange& range : slice.ranges) {
+                if (range.count > 0)
+                    slice.range_last[range.start + range.count - 1] = 1;
+            }
         }
-        layouts[si].command_bytes = command_bytes;
+        state_->cached_plan = std::move(built_slices);
+        state_->cached_plan_layouts = std::move(built_layouts);
+        state_->cached_plan_generation = state_->generation;
     }
+    const std::vector<JobSlice>& slices = state_->cached_plan;
+    const std::vector<SliceLayout>& layouts = state_->cached_plan_layouts;
 
     bool reuse_cache =
         state_->cached_generation == state_->generation &&
@@ -543,11 +551,6 @@ void Program::submit() {
                         "submission buffers do not fit the 32-bit command window");
         }
 
-        std::vector<char> range_last(count, 0);
-        for (const CoreRange& range : slice.ranges) {
-            if (range.count > 0) range_last[range.start + range.count - 1] = 1;
-        }
-
         std::vector<std::uint64_t> command_words;
         if (!reuse_cache) {
             command_words.assign(layout.command_bytes / sizeof(std::uint64_t), 0);
@@ -563,7 +566,7 @@ void Program::submit() {
                             task.body.size() * sizeof(std::uint64_t));
                 std::uint64_t* tail =
                     command_words.data() + word_offset + task.body.size();
-                if (!range_last[pos]) {
+                if (!slice.range_last[pos]) {
                     const RawTask& next_task =
                         state_->tasks[slice.order[pos + 1]];
                     const std::uint64_t next_address =

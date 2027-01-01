@@ -382,6 +382,14 @@
   round53 快）：yolo11n 1.014×/0.989×、yolo26s 1.000×/0.972×、yolov8s
   1.013×/0.990×，约 1%～2%。全量 ctest 37/37（77.3 s），yolo ctest 5/5
   （0.42 s）。
+- 提交计划缓存（第 59 轮）：`Program::submit` 按 generation 缓存由有序任务
+  切分出的 `JobSlice`、各核区间、`core_mask`、每片链尾标记和布局
+  （`chunk_offsets`、命令字节数）。generation 未变时（同一 Program 重复提交，
+  yolo 每帧调用一次）不再重扫全部任务/并行组/批次合并，也不再为每片分配
+  临时向量；只有 append/clear/core_limit 改变 generation 时才重建。命令与
+  描述符缓冲仍复用 round53 的缓存路径。7 模型 CPU 对比统计不变；相对
+  round57 的带降温 3 轮正反配对：yolo11n 1.009×/0.964×、yolo26s
+  1.025×/1.000×（约 1%～3%）；AXRKNPU ctest 37/37（79.1 s），yolo ctest 5/5。
 - 通道原子写越界修复：卷积任务会写入对齐后的完整通道原子（dense 16、
   depthwise 32；例如 depthwise C=80 的 16 通道尾 tile 实际写 32 通道）。
   `Device::create_feature_tensor` 因此在逻辑字节数之外预留到 32 通道对齐
