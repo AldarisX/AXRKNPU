@@ -380,7 +380,15 @@
   lane，同一 head 的 q/v 与各 head 的同序号切片合并，PV 卷积再由第二个批次
   跨 head 合并，因此 attention 每块的切片数从 11 降到 5–7（attention 不使用
   融合 SiLU，LUT 状态无影响）；v_flat concat 也作为一条 lane 并入第一个
-  批次，不再单独占一个切片；C2PSA.chunk 等 16 通道对齐的通道 Split 改为
+  批次，不再单独占一个切片；depthwise 的 position-encoding `pe` 卷积只读
+  vflat，附加在该 lane 的 concat 之后执行（round57/63），其输出再按 head
+  切成通道视图，作为每个 head 的 PV 卷积的 residual 由 `conv2d_add` 在 PV
+  批次内加入，因此 `attn.add` 节点不再单独成片、也省掉一次屏障；若 PV 不走
+  1x1 conv 路径或未找到该 Add，则在批次后用普通 EW Add 补上，语义不变。
+  7 模型 CPU 对比统计仍与 round62 完全一致；带降温 3 轮正反配对（相对
+  round62）：yolo26s 1.021×/0.983×（约 2%，两个 attention 块），yolo11n
+  约 1.011×/1.001×（约 0.5%），yolo11s 约 1.003×/0.996×（小幅）；无
+  attention 的 yolov8 系列不变。C2PSA.chunk 等 16 通道对齐的通道 Split 改为
   零拷贝视图，不发射拷贝任务。detect head 的三个尺度分支按卷积 run 自动
   识别为 lane，并在每个 run 内按数据依赖拆出互不依赖的连续子链（如一个
   尺度内的 cv2/cv3 分支）作为独立 lane，跨尺度的同序号切片合并，夹在 run
