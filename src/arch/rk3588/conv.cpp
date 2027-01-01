@@ -256,15 +256,24 @@ void build_conv_task(Program& program, const Conv2dJob& job,
         for (std::uint32_t table = 0; table < 2u; ++table) {
             body.push_back(encode_register(kTargetDpu, 0x4100,
                                            (2u | table) << 16));
-            // Direct SiLU tables have a constant LE half (offset only); with
-            // LE_START=LE_END=0 every negative index takes the zero-slope
-            // underflow extrapolation from LE[0], so only that entry is
-            // loaded.  The legacy table is not constant and keeps all 513.
-            const std::uint32_t entries =
-                (table == 0u && direct_silu) ? 1u : 513u;
-            for (std::uint32_t i = 0; i < entries; ++i) {
+            if (table == 0u && direct_silu) {
                 body.push_back(encode_register(kTargetDpu, 0x4104,
-                                               lut[table][i]));
+                                               lut[0][0]));
+            } else if (direct_silu) {
+                for (std::uint32_t i = 0; i < 257u; ++i) {
+                    body.push_back(encode_register(kTargetDpu, 0x4104,
+                                                   lut[1][i * 2u]));
+                }
+                // Also populate the last physical entry for the overflow base.
+                body.push_back(encode_register(kTargetDpu, 0x4100,
+                                               (2u | 1u) << 16 | 512u));
+                body.push_back(encode_register(kTargetDpu, 0x4104,
+                                               lut[1][512]));
+            } else {
+                for (std::uint32_t i = 0; i < 513u; ++i) {
+                    body.push_back(encode_register(kTargetDpu, 0x4104,
+                                                   lut[table][i]));
+                }
             }
         }
     }
@@ -381,7 +390,8 @@ void build_conv_task(Program& program, const Conv2dJob& job,
         std::uint32_t value = 0u;
         if (silu) {
             if (reg == 0x4108) value = 0x68u;
-            else if (reg == 0x410c) value = 0x50500u;
+            else if (reg == 0x410c)
+                value = direct_silu ? 0x60600u : 0x50500u;
             else if (reg == 0x4110) value = direct_silu ? 0u : 0xffffc000u;
             else if (reg == 0x411c) value = 0x4000u;
             else if (reg == 0x4128) {

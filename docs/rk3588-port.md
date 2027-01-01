@@ -187,11 +187,18 @@
   best 48/59、yolo11n 64/82、yolo11s 64/82、yolo26n 71/94、yolo26s 71/94、
   yolov8n 49/60、yolov8s 49/60。`YOLO_RKNPU_DIRECT_SILU=0` 可整体关闭。
   direct 表的 LE 半区是常数 offset（mid/wide 同）；把 `LUT_LE_START/LE_END`
-  设为 0 后，负索引走零斜率 underflow 并从 `LE[0]` 取常量值，因此每个 direct
-  任务只需写 `LE[0]` 1 项加 LO 513 项（共 515 项，原为 1026 项）；legacy 表
-  仍写满两表。`raw_direct_offset_silu/mid/wide` 的偏置扫描已包含
-  `-1000/-80` 极端输入；相对 round63 的带降温 5 轮正反配对：yolo11n
-  1.006×/0.987×、yolo26s 1.011×/1.003×，约 0.5%～1%。
+  设为 0 后，负索引走零斜率 underflow 并从 `LE[0]` 取常量值。第 65 轮又把
+  direct 的 `LUT_INFO` index select 从 5 改为 6（表内 x 步长 1/16），LO 表只需
+  写入偶数采样项 257 项（地址 0..256），并额外写物理末项 `LO[512]`（x=8 的
+  溢出基准，select=6 时硬件仍从该地址读取溢出端点）；加上 `LE[0]` 共 259 项
+  （原 515 项，再往前 1026 项），legacy 表仍写满两表。`raw_direct_offset_
+  silu/mid/wide` 偏置扫描含 `-1000/-80` 和 8..300 溢出区，全部 0 mismatch。
+  7 模型 CPU 统计（rms/maxdiff）：best 0.00858/0.1024、yolo11n
+  0.04816/1.049、yolo11s 0.01454/0.3251、yolo26n 0.03562/0.745、
+  yolo26s 0.04437/0.961、yolov8n 0.01488/0.378、yolov8s 0.01431/0.5269；
+  整体 rms 均值 0.02817→0.02578、最大误差 1.143→1.049，其中 yolo11n 和
+  yolo26n 的 rms 略升、其余模型均下降。相对 round64 的带降温 5 轮配对时序
+  在噪声内（约 ±1%）；收益主要是 LUT 写入再减半，且多数模型的对比误差下降。
   代价是零点附近 FP16 量化分辨率（约 2^-12）：7 模型 CPU 对比总体 rms 由
   0.02715 增至 0.02908，max diff 由 1.796 降至 1.247（best 0.175→0.113、
   yolo11n 0.327→1.247、yolo11s 0.950→0.497、yolo26n 0.805→0.810、
