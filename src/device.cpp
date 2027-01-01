@@ -592,6 +592,10 @@ bool Device::supports_conv2d_add() const {
     return architecture_of_device(state_).supports_conv2d_add();
 }
 
+float Device::conv_silu_bias_shift() const {
+    return architecture_of_device(state_).conv_silu_bias_shift();
+}
+
 bool Device::conv2d_requires_channel_tiling(
     uint32_t h, uint32_t w, uint32_t cin, uint32_t cout, uint32_t kernel,
     uint32_t stride, uint32_t pad_top, uint32_t pad_left,

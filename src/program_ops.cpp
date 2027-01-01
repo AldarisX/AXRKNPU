@@ -310,6 +310,22 @@ void encode_conv_compact_c3_public(Program& program, const Buffer& input,
                         "scaled SiLU compact convolution requires N%16==0 and N/H/W <= 8192");
         }
     }
+    if (attrs.silu_direct_offset) {
+        if (!attrs.silu) {
+            throw Error(ErrorCode::InvalidArgument,
+                        "direct-offset SiLU requires silu=true");
+        }
+        if (attrs.silu_scaled || attrs.silu_scaled_keep) {
+            throw Error(ErrorCode::Unsupported,
+                        "direct-offset SiLU cannot be combined with scaled SiLU");
+        }
+    }
+    if (attrs.silu_direct_wide && !attrs.silu_direct_offset) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "wide direct-offset SiLU requires silu_direct_offset=true");
+    }
+    job.silu_direct_offset = attrs.silu_direct_offset;
+    job.silu_direct_wide = attrs.silu_direct_offset && attrs.silu_direct_wide;
     architecture_of(program).encode_conv2d(program, job);
 }
 
@@ -846,6 +862,10 @@ void encode_conv_host_public(Program& program, const Tensor& input,
                         "direct-offset SiLU does not support residual Add");
         }
     }
+    if (attrs.silu_direct_wide && !direct_silu) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "wide direct-offset SiLU requires silu_direct_offset=true");
+    }
     arch::Conv2dJob plan_job;
     plan_job.h = dims.in.h;
     plan_job.w = dims.in.w;
@@ -933,6 +953,8 @@ void encode_conv_host_public(Program& program, const Tensor& input,
         job.silu_scaled = activation_silu && attrs.silu_scaled;
         job.silu_scaled_keep = activation_silu && attrs.silu_scaled_keep;
         job.silu_direct_offset = activation_silu && direct_silu;
+        job.silu_direct_wide = activation_silu && direct_silu &&
+                               attrs.silu_direct_wide;
         job.input_offset = attrs.input_offset;
         job.input_layout = FeatureLayout::Aligned;
         job.compact_c3 = false;

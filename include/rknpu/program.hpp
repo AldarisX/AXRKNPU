@@ -52,12 +52,18 @@ struct Conv2dAttrs {
     // the output is SiLU(x)/kSiluScaledRestore, so the consumer must multiply
     // its input weights by kSiluScaledRestore.
     bool silu_scaled_keep = false;
-    // RK3588 only, host-weight conv2d API: write FP16
+    // RK3588 only, host-weight conv2d and compact C=3 APIs: write FP16
     // SiLU(x)+kSiluDirectOutputOffset directly instead of a separate FP32
     // intermediate and conversion task. Requires silu=true, no residual, and
     // a single input-channel chunk. The caller must compensate the offset in
-    // the consumer's bias.
+    // the consumer's bias. The host-weight API applies the internal hardware
+    // bias shift itself; callers of conv2d_compact_c3 must add
+    // Device::conv_silu_bias_shift() to their bias buffer values.
     bool silu_direct_offset = false;
+    // Use the wider-range direct LUT (output range ~±256, 4x coarser steps)
+    // for early layers whose activations can exceed the default ~64 ceiling.
+    // Requires silu_direct_offset=true.
+    bool silu_direct_wide = false;
     // The input feature carries a constant offset (for example
     // kSiluDirectOutputOffset from a silu_direct_offset producer). The
     // convolution pads with this value so a constant bias correction is exact
@@ -264,7 +270,9 @@ public:
     // [N/8][K*K][8][4] FP16 layout produced by
     // Device::pack_conv_weight_c3_fp16. Output is a normal Feature tensor
     // with N channels. Optional FP32 bias and fused SiLU follow the same
-    // attributes as conv2d; depthwise is not supported here.
+    // attributes as conv2d; depthwise is not supported here. When
+    // attrs.silu_direct_offset is set, the bias buffer must already include
+    // Device::conv_silu_bias_shift() (see Conv2dAttrs).
     void conv2d_compact_c3(const Buffer& input, uint32_t h, uint32_t w,
                            const Buffer& weight, const Tensor& output,
                            const Conv2dAttrs& attrs);

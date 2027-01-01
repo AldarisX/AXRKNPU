@@ -115,7 +115,9 @@
   设为 `2*full_plane - band_rows*W*16`，使输入平面步进保持完整的双平面
   步长；该行 band 路径要求 `W%4==0`。稠密卷积在
   `kernel>1`、`N>=128` 且
-  空间 band 数不超过 2 时，会把输出通道按 16 通道权重组分到最多 3 个均衡
+  空间 band 数为 1–2，或空间 band 数为 4 且不是 3 的倍数时（4 band 在
+  三核上为 2/1/1，切成 3 个输出通道 tile 后共有 12 个任务，负载均衡），
+  会把输出通道按 16 通道权重组分到最多 3 个均衡
   tile（权重、bias、FP32/FP16 输出指针按 `c0` 偏移），并按 band 轮转
   tile 顺序以改善 3 核轮询均衡；对 `kernel==1` 的 1×1 卷积，只有权重字节数
   大于输入特征字节数一半（`weight_bytes*2 > input_bytes`）时也做同样的三
@@ -130,7 +132,12 @@
   若 CBUF 原本已规划出 4–14 个 band 且数量不是 3 的倍数、同时权重字节数
   不超过输入特征字节数一半，则搜索下一个 3 的倍数 band 数（最多 18 band）
   并采用恰好该数量的规划，以平衡三核任务数（例如 5→6、7→9、13→15）。
-  搜索不到恰好目标 band 数时保持原规划不变。
+  搜索不到恰好目标 band 数时保持原规划不变。第 55 轮把输出通道 tile 的
+  条件从 `bands<=2` 放宽到上述 4-band 情形：yolo26s 的 `7.Conv`（4 band，
+  0.88–0.93→0.759 ms）与 `20.Conv`（4 band，0.45–0.50→0.448 ms）切片变快，
+  其余切片不变；相对 round53 的带降温 3 轮正反配对中位数为 yolo26s
+  1.016×/0.980×、yolov8s 1.004×/0.987×、yolo11n 1.009×/0.997×，约 0.5%～1.5%；
+  7 模型 CPU 对比统计与 round53 完全一致。
 - RK3588 direct-offset SiLU（host-weight 卷积 API，实机验证）：对满足
   `silu=true`、无 residual、非 scaled 且 `conv2d_channel_plan` 不要求输入
   通道分块的卷积，`Conv2dAttrs::silu_direct_offset` 让卷积任务直接写 FP16
@@ -170,6 +177,31 @@
   更明显。配对基准（5 轮、正反顺序）：相对 round45 final 中位 1.046–1.086× /
   0.912–0.938×（再快约 5–9%）；相对 round42 final 累计 1.186–1.258× /
   0.783–0.856×（累计约 17–28%）。
+- RK3588 宽范围 direct-offset SiLU LUT（`Conv2dAttrs::silu_direct_wide`，
+  实机验证，默认不在 yolo 中启用）：默认 `kSiluDirectLut` 用 Q10 表，
+  输出范围约 ±64；把表改为 Q8（`kSiluDirectWideLut`，LO 存
+  `(SiLU+0.3125)*256`），`OUT_CVT MINUS_EXP=8`、LO 溢出斜率 shift 改为 2
+  （保持输出斜率 1.0），即可把 16-bit q 的输出上限扩到约 256。偏置
+  `0..300` 的 `raw_direct_offset_wide` 用例为 0/256 mismatch，最大误差
+  0.00098，偏置 300 时按预期饱和到 256。精度代价是输出量化步长从
+  2^-10 量级变成 2^-8：只对 layer 1 启用时 7 模型 rms 均值从 0.02908
+  升到 0.03561（yolo26s 0.049→0.079、yolo11s 0.017→0.023、yolo26n
+  0.037→0.048、yolov8n 0.021→0.025；yolo11n/yolov8s/best 反而略好），
+  相对 round53 的配对基准只快约 1%～3%，因此没有开启；该能力保留为
+  API 供更大动态范围的场景选择使用。
+- RK3588 compact C=3 direct-offset SiLU（`conv2d_compact_c3`，实机验证）：
+  `encode_conv_compact_c3_public` 现在接受 `silu_direct_offset` /
+  `silu_direct_wide`，沿用 dense direct 的 DPU 格式与 LUT 配置。原始
+  compact API 直接接收已打包的 bias 缓冲，因此调用方需要先给 bias 加上
+  `Device::conv_silu_bias_shift()`（RK3588 为 100）；该函数由 host-weight
+  API 内部自动应用。`c3_direct_s2`（20×16×3→16 k3s2）与
+  `c3_direct_banded`（64×64×3→16 k3）硬件测试均为 0 mismatch，最大误差
+  约 0.0015。把该路径用于 yolo 的 layer 0（compact C3 stem）时，相对
+  round53 配对基准 yolo11n 约 1.042×/0.970×、yolo26s 约 1.015×/0.968×
+  （约 2%～4%），但 yolo26s 的 rms 从 0.049 升到 0.0758、max diff
+  从 1.143 升到 1.707（layer 0 有 293 个激活超过 64 被窄表饱和；改用宽表
+  后 rms 仍为 0.0755，说明主要是直接写 FP16+offset 的量化代价），
+  yolo11n 的 rms 反而略降到 0.0455；因跨模型精度代价不一致，yolo 暂不启用。
 - RK3588 fused conv residual Add（`Program::conv2d_add`，实机验证）：dense
   卷积（groups=1，C=8 或 C%16==0，N%8==0，不走输入通道分块，且不是
   direct-offset SiLU）可把残差 Add 融合进卷积提交。这不是硬件 EW 融合：
@@ -492,7 +524,9 @@ ctest --test-dir build --output-on-failure
   `raw_direct_offset_cv32pair`、`raw_direct_offset_dwchain`、
   `raw_direct_offset_dwdirect` 等两层至四层补偿链；覆盖 padding、
   input_offset、depthwise、256→256 通道 tile，全部 0 mismatch（最大误差约
-  0.003）。新增 `raw_direct_offset_add_chain`（direct+normal 经 Add 后接
+  0.003）。另新增 `raw_direct_offset_wide`（宽表 0..300 偏置扫描）以及
+  compact C=3 direct 的 `c3_direct_s2`、`c3_direct_banded`。新增
+  `raw_direct_offset_add_chain`（direct+normal 经 Add 后接
   padded SiLU conv）与 `raw_direct_offset_pool_concat`（direct 经 MaxPool
   与 Concat 后接 conv），最大误差分别约 0.001 与 0.00035。新增
   `conv2d_add` RK3588 用例：serial/parallel 的 SiLU 与 no-SiLU 卷积、C=8

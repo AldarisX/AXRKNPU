@@ -81,7 +81,16 @@ bool run_case(Device& device, const char* name, unsigned h, unsigned w,
         wb.write(packed.data(), packed.size() * 2u);
     }
     Buffer bias_buf = device.allocate(cout * sizeof(float));
-    bias_buf.write(bias.data(), cout * sizeof(float));
+    if (compact_c3 && direct_offset) {
+        // The raw compact C=3 API takes already-shifted bias values; the
+        // host-weight API applies the shift internally.
+        std::vector<float> shifted(bias);
+        const float shift = device.conv_silu_bias_shift();
+        for (float& v : shifted) v += shift;
+        bias_buf.write(shifted.data(), cout * sizeof(float));
+    } else {
+        bias_buf.write(bias.data(), cout * sizeof(float));
+    }
 
     Tensor out = device.create_feature_tensor(
         Shape({static_cast<int>(cout), static_cast<int>(hout),
@@ -308,6 +317,55 @@ bool run_direct_offset_bias_case(Device& device) {
         }
     }
     std::printf("RK3588 conv direct-offset silu bias sweep (16 channels, [-80,30]): %d/%zu mismatches, max error %g\n",
+                mismatches, got.size(), max_err);
+    return mismatches == 0;
+}
+
+bool run_direct_offset_wide_case(Device& device) {
+    constexpr unsigned C = 16, N = 16, H = 4, W = 4, K = 1;
+    std::vector<float> in((size_t)C * H * W, 0.0f);
+    std::vector<float> wt((size_t)N * C * K * K, 0.0f);
+    const float bias_values[N] = {
+        0.0f, 1.0f, 8.0f, 30.0f, 40.0f, 60.0f, 64.0f, 70.0f,
+        100.0f, 120.0f, 150.0f, 180.0f, 200.0f, 220.0f, 250.0f, 300.0f};
+    std::vector<float> bias(bias_values, bias_values + N);
+    Tensor input = device.create_feature_tensor(
+        Shape({static_cast<int>(C), static_cast<int>(H),
+               static_cast<int>(W)}));
+    device.write_feature(input, in);
+    Tensor out = device.create_feature_tensor(
+        Shape({static_cast<int>(N), static_cast<int>(H),
+               static_cast<int>(W)}));
+    Conv2dAttrs attrs;
+    attrs.kernel = K;
+    attrs.silu = true;
+    attrs.silu_direct_offset = true;
+    attrs.silu_direct_wide = true;
+    Program program(device);
+    program.conv2d(input, wt, bias, out, attrs);
+    program.submit();
+    const std::vector<float> got = device.read_feature(out);
+    int mismatches = 0;
+    double max_err = 0.0;
+    const std::size_t pixels = static_cast<std::size_t>(H) * W;
+    for (unsigned n = 0; n < N; ++n) {
+        float expected = silu_ref(bias[n]) + rknpu::kSiluDirectOutputOffset;
+        if (expected > 255.99f) expected = 255.99f;  // wide LUT saturation
+        expected = quant(expected);
+        for (std::size_t p = 0; p < pixels; ++p) {
+            const float error = std::fabs(got[n * pixels + p] - expected);
+            if (error > max_err) max_err = error;
+            const float tol = 0.01f + 0.01f * std::fabs(expected);
+            if (error > tol) {
+                if (mismatches < 8) {
+                    std::printf("wide direct-offset silu mismatch n%u p%zu: got %g expected %g\n",
+                                n, p, got[n * pixels + p], expected);
+                }
+                ++mismatches;
+            }
+        }
+    }
+    std::printf("RK3588 conv wide direct-offset silu bias sweep (0..300): %d/%zu mismatches, max error %g\n",
                 mismatches, got.size(), max_err);
     return mismatches == 0;
 }
@@ -1114,6 +1172,8 @@ int main(int argc, char** argv) {
             ok = run_lut_reuse_case(device) && ok;
         if (g_filter == nullptr || std::strcmp(g_filter, "raw_direct_offset_silu") == 0)
             ok = run_direct_offset_bias_case(device) && ok;
+        if (g_filter == nullptr || std::strcmp(g_filter, "raw_direct_offset_wide") == 0)
+            ok = run_direct_offset_wide_case(device) && ok;
         if (g_filter == nullptr || std::strcmp(g_filter, "raw_direct_offset_chain") == 0)
             ok = run_direct_offset_chain_case(device) && ok;
         if (g_filter == nullptr || std::strcmp(g_filter, "raw_direct_offset_chain3") == 0)
@@ -1166,6 +1226,8 @@ int main(int argc, char** argv) {
         ok = run_case(device, "c3_s2_w16", 20, 16, 3, 16, 3, 2, 1, false, true, true) && ok;
         ok = run_case(device, "c3_s2_w16s1", 16, 16, 3, 16, 3, 2, 1, false, false, true) && ok;
         ok = run_case(device, "c3_banded", 128, 128, 3, 16, 3, 1, 1, false, true, true) && ok;
+        ok = run_case(device, "c3_direct_s2", 20, 16, 3, 16, 3, 2, 1, false, true, true, false, 0, true) && ok;
+        ok = run_case(device, "c3_direct_banded", 64, 64, 3, 16, 3, 1, 1, false, true, true, false, 0, true) && ok;
         if (!ok) return 1;
         std::printf("RK3588 conv tests: ok\n");
         return 0;

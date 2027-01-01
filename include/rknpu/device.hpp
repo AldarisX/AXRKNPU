@@ -128,6 +128,10 @@ public:
     // SoC capability queries for optional fused/graph optimizations.
     bool supports_scaled_silu() const;
     bool supports_silu_direct_offset() const;
+    // Internal bias shift the direct-offset SiLU convolution needs in its
+    // hardware bias (RK3588 uses 100). Host-weight APIs apply it internally;
+    // callers of the raw compact C=3 API must add it to the bias buffer.
+    float conv_silu_bias_shift() const;
     bool supports_conv2d_add() const;
     bool supports_int8_conv2d() const;
     // Query whether the active architecture would split a dense/depthwise

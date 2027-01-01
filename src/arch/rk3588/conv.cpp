@@ -223,6 +223,7 @@ void build_conv_task(Program& program, const Conv2dJob& job,
     const std::uint32_t dma_con2 =
         compact_c3 ? job.w * (job.h - 1u) : job.w * (job.h - 4u);
     const bool direct_silu = silu && job.silu_direct_offset;
+    const bool direct_wide = direct_silu && job.silu_direct_wide;
     if (direct_silu && job.residual != nullptr) {
         throw Error(ErrorCode::Unsupported,
                     "RK3588 direct-offset SiLU does not support residual Add");
@@ -247,7 +248,9 @@ void build_conv_task(Program& program, const Conv2dJob& job,
         // core instead of emitting a separate DPU loader task.  The LUT
         // access writes precede the convolution's DPU wake word, so the
         // table is in place before the EW/LUT stage reads it.
-        const auto& lut = direct_silu ? kSiluDirectLut : kSiluLut;
+        const auto& lut = direct_silu
+            ? (direct_wide ? kSiluDirectWideLut : kSiluDirectLut)
+            : kSiluLut;
         for (std::uint32_t table = 0; table < 2u; ++table) {
             body.push_back(encode_register(kTargetDpu, 0x4100,
                                            (2u | table) << 16));
@@ -358,7 +361,7 @@ void build_conv_task(Program& program, const Conv2dJob& job,
     dpu(0x407c, 0u);
     dpu(0x4080, 0u);
     dpu(0x4084, 0x10001u);
-    dpu(0x4088, direct_silu ? 0x8000a000u : 0u);
+    dpu(0x4088, direct_silu ? (direct_wide ? 0x80008000u : 0x8000a000u) : 0u);
     for (std::uint32_t reg = 0x4090; reg <= 0x40acu; reg += 4u) {
         dpu(reg, 0u);
     }
@@ -374,7 +377,7 @@ void build_conv_task(Program& program, const Conv2dJob& job,
             else if (reg == 0x4128) {
                 value = direct_silu ? 0x00010000u : 0x40320000u;
             } else if (reg == 0x412c) {
-                value = direct_silu ? 0u : 0x1a0u;
+                value = direct_silu ? (direct_wide ? 0x40u : 0u) : 0x1a0u;
             }
         }
         dpu(reg, value);
@@ -580,9 +583,16 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
         }
     }
     const bool direct_silu = silu && job.silu_direct_offset;
+    if (job.silu_direct_wide && !direct_silu) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "wide direct-offset SiLU requires silu_direct_offset");
+    }
     const bool legacy_silu = silu && !direct_silu;
+    const bool direct_wide = direct_silu && job.silu_direct_wide;
     const void* silu_lut_ptr =
-        direct_silu ? static_cast<const void*>(kSiluDirectLut)
+        direct_silu ? static_cast<const void*>(direct_wide
+                                                   ? kSiluDirectWideLut
+                                                   : kSiluDirectLut)
                     : static_cast<const void*>(kSiluLut);
 
     const auto device = ProgramAccess::state(program).device;
@@ -704,7 +714,8 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     // 20x20); input-heavy 1x1 layers keep their spatial band plan.
     if (!depthwise && !compact_c3 &&
         job.cout % 16u == 0u && job.cout >= 128u &&
-        plan.bands.size() <= 2u &&
+        (plan.bands.size() <= 2u ||
+         (plan.bands.size() <= 4u && plan.bands.size() % 3u != 0u)) &&
         (job.kernel > 1u || weight_bytes * 2u > input_bytes)) {
         const std::uint32_t units = job.cout / 16u;
         const std::uint32_t ntiles = 3u;

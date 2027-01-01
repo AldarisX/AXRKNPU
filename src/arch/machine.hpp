@@ -46,6 +46,9 @@ struct Conv2dJob {
     bool silu_scaled = false;  // weights/bias pre-scaled by 1/F; SiLU output scaled by 1/restore
     bool silu_scaled_keep = false;  // leave the scaled FP16 intermediate in the output
     bool silu_direct_offset = false;  // host API: write FP16 SiLU(x)+offset directly
+    // Use the wide-range direct LUT (Q8, outputs up to ~256) instead of the
+    // default Q10 table (outputs up to ~64). Requires silu_direct_offset.
+    bool silu_direct_wide = false;
     float input_offset = 0.0f;  // constant offset carried by every input channel
     FeatureLayout input_layout = FeatureLayout::Compact;
     // First-layer compact C=3 path: input is NHWC FP16 with rows stored as
