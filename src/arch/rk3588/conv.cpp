@@ -1345,6 +1345,16 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
         add.op = ElementwiseOp::Add;
         encode_elementwise(program, add);
     }
+    // A standalone parallel convolution group assigns its first task to
+    // core 0 and that task loaded this LUT.  Preserve the tracked table so a
+    // following serial task using the same LUT can skip a reload.  Groups
+    // inside a Program lane batch are redistributed across cores and must
+    // keep the conservative clearing done by the batch scheduler.
+    ProgramState& state = ProgramAccess::state(program);
+    if (can_parallel && silu && !state.batch_open &&
+        state.active_parallel_group == 0u) {
+        state.core0_lut = silu_lut_ptr;
+    }
 }
 
 namespace {
