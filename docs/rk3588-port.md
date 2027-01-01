@@ -234,7 +234,7 @@
   mid（给约 128 上限留出 offset/舍入余量），≤252 用 Q8 wide（给约 256 上限
   留余量），否则保持两段式。实测上界：yolo11n 88.7、yolo26n 94.2、yolov8n
   72.3、yolov8s 124.8、best 104.3（Q9 mid）；yolo11s 231.2（Q8 wide）；
-  yolo26s 653.1（两段式）。这是对任意合法归一化输入的保证，而不是按测试图
+  yolo26s 653.1（round74 起用 Q6，见下条）。这是对任意合法归一化输入的保证，而不是按测试图
   或通道数挑选。12 张测试图上已启用模型 layer 0 实测最大分别为
   70.5/77.5/59.7/70.8/86.0（落入各自表范围）。启用后 7 模型统计
   （rms/maxdiff）：best 0.01148/0.1252、yolo11n 0.04781/1.08、
@@ -244,6 +244,21 @@
   1.032×/0.977×、yolov8n 1.035×/0.965×、best 1.036×/0.961×、yolov8s
   1.028×/0.961×（相对 round59/round60），yolo11s 1.018×/0.970×（相对
   round61），约快 2%～4%；上界超过 252 的 yolo26s 不变。
+- RK3588 Q6 direct-offset SiLU LUT（`Conv2dAttrs::silu_direct_q6`，round74，
+  实机验证）：为最坏上界超过 Q8 范围（~256）的 compact stem 增加 Q6 表
+  `kSiluDirectQ6Lut`（LO 存 `(SiLU+0.3125)*64`、LE 存 `0.3125*64=20`，
+  `OUT_CVT MINUS_EXP=6`，LO 溢出斜率 shift=4 即 `0x80`，输出范围约 1024）。
+  `raw_direct_offset_q6` 偏置扫描（-1000/-80 至 1000，含 0..300 溢出段）
+  为 0/256 mismatch、最大误差 0。yolo 对 compact stem 的上界选择扩展为
+  ≤126 Q9、≤252 Q8、≤1000 Q6，因此 yolo26s（上界 653.1）的 layer 0
+  从两段式切换为 direct；`YOLO_RKNPU_DIRECT_Q6=0` 可回退。其他模型统计
+  不变；yolo26s CPU compare 的 rms/maxdiff 从 0.04437/0.961 变为
+  0.09349/2.551，这是 Q6 输出量化步长（约 2^-6）明显变粗的代价。作为实际
+  任务侧的抽查，30 张真实图像上 Q6 与 legacy stem 的检测类别/数量全部一致，
+  检测置信度最大差约 0.011、框坐标差约 0.1 px；30 张中有 8 张存在检测目标。
+  独立进程 4 轮×20 次重复基准中 yolo26s 快约 1.041×（约 4%）。如果对
+  特征图误差零容忍，可用上述环境变量回退到两段式。
+- RK3588 compact C=3 direct-offset SiLU（`conv2d_compact_c3`，实机验证）：
 - RK3588 compact C=3 direct-offset SiLU（`conv2d_compact_c3`，实机验证）：
   `encode_conv_compact_c3_public` 现在接受 `silu_direct_offset` /
   `silu_direct_mid` / `silu_direct_wide`，沿用 dense direct 的 DPU 格式与

@@ -371,6 +371,55 @@ bool run_direct_offset_wide_case(Device& device) {
     return mismatches == 0;
 }
 
+bool run_direct_offset_q6_case(Device& device) {
+    constexpr unsigned C = 16, N = 16, H = 4, W = 4, K = 1;
+    std::vector<float> in((size_t)C * H * W, 0.0f);
+    std::vector<float> wt((size_t)N * C * K * K, 0.0f);
+    const float bias_values[N] = {
+        -1000.0f, -80.0f, 8.0f, 30.0f, 64.0f, 126.0f, 128.0f, 252.0f,
+        256.0f, 300.0f, 400.0f, 500.0f, 650.0f, 800.0f, 950.0f, 1000.0f};
+    std::vector<float> bias(bias_values, bias_values + N);
+    Tensor input = device.create_feature_tensor(
+        Shape({static_cast<int>(C), static_cast<int>(H),
+               static_cast<int>(W)}));
+    device.write_feature(input, in);
+    Tensor out = device.create_feature_tensor(
+        Shape({static_cast<int>(N), static_cast<int>(H),
+               static_cast<int>(W)}));
+    Conv2dAttrs attrs;
+    attrs.kernel = K;
+    attrs.silu = true;
+    attrs.silu_direct_offset = true;
+    attrs.silu_direct_q6 = true;
+    Program program(device);
+    program.conv2d(input, wt, bias, out, attrs);
+    program.submit();
+    const std::vector<float> got = device.read_feature(out);
+    int mismatches = 0;
+    double max_err = 0.0;
+    const std::size_t pixels = static_cast<std::size_t>(H) * W;
+    for (unsigned n = 0; n < N; ++n) {
+        float expected = silu_ref(bias[n]) + rknpu::kSiluDirectOutputOffset;
+        if (expected > 1023.98f) expected = 1023.98f;  // Q6 LUT saturation
+        expected = quant(expected);
+        for (std::size_t p = 0; p < pixels; ++p) {
+            const float error = std::fabs(got[n * pixels + p] - expected);
+            if (error > max_err) max_err = error;
+            const float tol = 0.02f + 0.02f * std::fabs(expected);
+            if (error > tol) {
+                if (mismatches < 8) {
+                    std::printf("Q6 direct-offset silu mismatch n%u p%zu: got %g expected %g\n",
+                                n, p, got[n * pixels + p], expected);
+                }
+                ++mismatches;
+            }
+        }
+    }
+    std::printf("RK3588 conv Q6 direct-offset silu bias sweep (0..1000): %d/%zu mismatches, max error %g\n",
+                mismatches, got.size(), max_err);
+    return mismatches == 0;
+}
+
 bool run_direct_offset_mid_case(Device& device) {
     constexpr unsigned C = 16, N = 16, H = 4, W = 4, K = 1;
     std::vector<float> in((size_t)C * H * W, 0.0f);
@@ -1224,6 +1273,8 @@ int main(int argc, char** argv) {
             ok = run_direct_offset_bias_case(device) && ok;
         if (g_filter == nullptr || std::strcmp(g_filter, "raw_direct_offset_wide") == 0)
             ok = run_direct_offset_wide_case(device) && ok;
+        if (g_filter == nullptr || std::strcmp(g_filter, "raw_direct_offset_q6") == 0)
+            ok = run_direct_offset_q6_case(device) && ok;
         if (g_filter == nullptr || std::strcmp(g_filter, "raw_direct_offset_mid") == 0)
             ok = run_direct_offset_mid_case(device) && ok;
         if (g_filter == nullptr || std::strcmp(g_filter, "raw_direct_offset_chain") == 0)

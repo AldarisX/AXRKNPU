@@ -69,6 +69,11 @@ struct Conv2dAttrs {
     // Requires silu_direct_offset=true; mutually exclusive with
     // silu_direct_wide.
     bool silu_direct_mid = false;
+    // Use the Q6 direct LUT (output range ~±1024, 16x coarser steps) for a
+    // compact C=3 stem whose worst-case activation bound exceeds the wide
+    // range. Requires silu_direct_offset=true; mutually exclusive with the
+    // mid and wide tables.
+    bool silu_direct_q6 = false;
     // The input feature carries a constant offset (for example
     // kSiluDirectOutputOffset from a silu_direct_offset producer). The
     // convolution pads with this value so a constant bias correction is exact

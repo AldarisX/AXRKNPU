@@ -53,6 +53,9 @@ struct Conv2dJob {
     // default Q10 table. Requires silu_direct_offset; mutually exclusive with
     // silu_direct_wide.
     bool silu_direct_mid = false;
+    // Use the Q6 direct LUT (outputs up to ~1024). Requires
+    // silu_direct_offset; mutually exclusive with mid/wide.
+    bool silu_direct_q6 = false;
     float input_offset = 0.0f;  // constant offset carried by every input channel
     FeatureLayout input_layout = FeatureLayout::Compact;
     // First-layer compact C=3 path: input is NHWC FP16 with rows stored as

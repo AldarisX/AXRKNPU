@@ -225,6 +225,7 @@ void build_conv_task(Program& program, const Conv2dJob& job,
     const bool direct_silu = silu && job.silu_direct_offset;
     const bool direct_wide = direct_silu && job.silu_direct_wide;
     const bool direct_mid = direct_silu && job.silu_direct_mid;
+    const bool direct_q6 = direct_silu && job.silu_direct_q6;
     if (direct_silu && job.residual != nullptr) {
         throw Error(ErrorCode::Unsupported,
                     "RK3588 direct-offset SiLU does not support residual Add");
@@ -250,8 +251,10 @@ void build_conv_task(Program& program, const Conv2dJob& job,
         // access writes precede the convolution's DPU wake word, so the
         // table is in place before the EW/LUT stage reads it.
         const auto& lut = direct_silu
-            ? (direct_mid ? kSiluDirectMidLut
-                          : (direct_wide ? kSiluDirectWideLut : kSiluDirectLut))
+            ? (direct_q6 ? kSiluDirectQ6Lut
+                         : (direct_mid ? kSiluDirectMidLut
+                                       : (direct_wide ? kSiluDirectWideLut
+                                                      : kSiluDirectLut)))
             : kSiluLut;
         for (std::uint32_t table = 0; table < 2u; ++table) {
             body.push_back(encode_register(kTargetDpu, 0x4100,
@@ -378,8 +381,10 @@ void build_conv_task(Program& program, const Conv2dJob& job,
     dpu(0x407c, 0u);
     dpu(0x4080, 0u);
     dpu(0x4084, 0x10001u);
-    dpu(0x4088, direct_silu ? (direct_mid ? 0x80009000u
-                                         : (direct_wide ? 0x80008000u : 0x8000a000u))
+    dpu(0x4088, direct_silu ? (direct_q6 ? 0x80006000u
+                                         : (direct_mid ? 0x80009000u
+                                                       : (direct_wide ? 0x80008000u
+                                                                      : 0x8000a000u)))
                              : 0u);
     for (std::uint32_t reg = 0x4090; reg <= 0x40acu; reg += 4u) {
         dpu(reg, 0u);
@@ -397,8 +402,9 @@ void build_conv_task(Program& program, const Conv2dJob& job,
             else if (reg == 0x4128) {
                 value = direct_silu ? 0x00010000u : 0x40320000u;
             } else if (reg == 0x412c) {
-                value = direct_silu ? (direct_mid ? 0x20u
-                                                  : (direct_wide ? 0x40u : 0u))
+                value = direct_silu ? (direct_q6 ? 0x80u
+                                                 : (direct_mid ? 0x20u
+                                                               : (direct_wide ? 0x40u : 0u)))
                                     : 0x1a0u;
             }
         }
@@ -629,14 +635,25 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
         throw Error(ErrorCode::InvalidArgument,
                     "mid and wide direct-offset SiLU LUTs are mutually exclusive");
     }
+    if (job.silu_direct_q6 && !direct_silu) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "Q6 direct-offset SiLU requires silu_direct_offset");
+    }
+    if (job.silu_direct_q6 &&
+        (job.silu_direct_mid || job.silu_direct_wide)) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "Q6 and mid/wide direct-offset SiLU LUTs are mutually exclusive");
+    }
     const bool legacy_silu = silu && !direct_silu;
     const bool direct_wide = direct_silu && job.silu_direct_wide;
     const bool direct_mid = direct_silu && job.silu_direct_mid;
+    const bool direct_q6 = direct_silu && job.silu_direct_q6;
     const void* silu_lut_ptr =
         direct_silu ? static_cast<const void*>(
-                          direct_mid ? kSiluDirectMidLut
-                                     : (direct_wide ? kSiluDirectWideLut
-                                                    : kSiluDirectLut))
+                          direct_q6 ? kSiluDirectQ6Lut
+                                    : (direct_mid ? kSiluDirectMidLut
+                                                  : (direct_wide ? kSiluDirectWideLut
+                                                                 : kSiluDirectLut)))
                     : static_cast<const void*>(kSiluLut);
 
     const auto device = ProgramAccess::state(program).device;

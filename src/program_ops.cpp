@@ -332,9 +332,18 @@ void encode_conv_compact_c3_public(Program& program, const Buffer& input,
         throw Error(ErrorCode::InvalidArgument,
                     "mid and wide direct-offset SiLU LUTs are mutually exclusive");
     }
+    if (attrs.silu_direct_q6 && !attrs.silu_direct_offset) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "Q6 direct-offset SiLU requires silu_direct_offset=true");
+    }
+    if (attrs.silu_direct_q6 && (attrs.silu_direct_mid || attrs.silu_direct_wide)) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "Q6 and mid/wide direct-offset SiLU LUTs are mutually exclusive");
+    }
     job.silu_direct_offset = attrs.silu_direct_offset;
     job.silu_direct_wide = attrs.silu_direct_offset && attrs.silu_direct_wide;
     job.silu_direct_mid = attrs.silu_direct_offset && attrs.silu_direct_mid;
+    job.silu_direct_q6 = attrs.silu_direct_offset && attrs.silu_direct_q6;
     architecture_of(program).encode_conv2d(program, job);
 }
 
@@ -883,6 +892,14 @@ void encode_conv_host_public(Program& program, const Tensor& input,
         throw Error(ErrorCode::InvalidArgument,
                     "mid and wide direct-offset SiLU LUTs are mutually exclusive");
     }
+    if (attrs.silu_direct_q6 && !direct_silu) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "Q6 direct-offset SiLU requires silu_direct_offset=true");
+    }
+    if (attrs.silu_direct_q6 && (attrs.silu_direct_mid || attrs.silu_direct_wide)) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "Q6 and mid/wide direct-offset SiLU LUTs are mutually exclusive");
+    }
     arch::Conv2dJob plan_job;
     plan_job.h = dims.in.h;
     plan_job.w = dims.in.w;
@@ -974,6 +991,8 @@ void encode_conv_host_public(Program& program, const Tensor& input,
                                attrs.silu_direct_wide;
         job.silu_direct_mid = activation_silu && direct_silu &&
                               attrs.silu_direct_mid;
+        job.silu_direct_q6 = activation_silu && direct_silu &&
+                             attrs.silu_direct_q6;
         job.input_offset = attrs.input_offset;
         job.input_layout = FeatureLayout::Aligned;
         job.compact_c3 = false;
