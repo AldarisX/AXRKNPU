@@ -176,9 +176,9 @@
   Mul 等）强制标记 0；Add 的两个输入不能同时带偏移（会变成 2×offset，规划器
   直接拒绝）；每个小的 Add 约束分量求最优标记（当前各模型分量最多 5 个变量），
   以移除的转换元素数最大为目标。跳过量化、输入通道分块、fused add；compact
-  C=3 stem 仅在预激活上界不超过 126 时用 Q9 mid 表启用（见下条），layer 1
-  保持两段式。
-  顶层 layer 输出（索引 >=2）以及窄 compact C3 layer 0 也可以携带偏移，`get()`
+  C=3 stem 按预激活上界选择 LUT（≤126 用 Q9 mid，≤252 用 Q8 wide，见下条），
+  layer 1 保持两段式。
+  顶层 layer 输出（索引 >=2）以及满足上界的 compact C3 layer 0 也可以携带偏移，`get()`
   在外部读回（graph/layer 输出、--dump-node、--dump-layers）时统一减去 0.3125，
   因此读出仍为逻辑值；graph outputs 和 layer 1 强制保持普通值，因为 me=10 的
   direct LUT 输出在约 63.7（加 offset 前约 64）饱和，而宽 stem/layer 1 激活
@@ -195,7 +195,7 @@
   0.912–0.938×（再快约 5–9%）；相对 round42 final 累计 1.186–1.258× /
   0.783–0.856×（累计约 17–28%）。
 - RK3588 宽范围 direct-offset SiLU LUT（`Conv2dAttrs::silu_direct_wide`，
-  实机验证，默认不在 yolo 中启用）：默认 `kSiluDirectLut` 用 Q10 表，
+  实机验证，round62 起用于上界在 (126,252] 的 compact C3 stem）：默认 `kSiluDirectLut` 用 Q10 表，
   输出范围约 ±64；把表改为 Q8（`kSiluDirectWideLut`，LO 存
   `(SiLU+0.3125)*256`），`OUT_CVT MINUS_EXP=8`、LO 溢出斜率 shift 改为 2
   （保持输出斜率 1.0），即可把 16-bit q 的输出上限扩到约 256。偏置
@@ -204,8 +204,9 @@
   2^-10 量级变成 2^-8：只对 layer 1 启用时 7 模型 rms 均值从 0.02908
   升到 0.03561（yolo26s 0.049→0.079、yolo11s 0.017→0.023、yolo26n
   0.037→0.048、yolov8n 0.021→0.025；yolo11n/yolov8s/best 反而略好），
-  相对 round53 的配对基准只快约 1%～3%，因此没有开启；该能力保留为
-  API 供更大动态范围的场景选择使用。
+  作为常规 layer 2+ 路径只快约 1%～3% 且精度代价大，因此不普遍开启；
+  round62 起仅对预激活上界在 (126,252] 的 compact C3 stem 使用（当前为
+  yolo11s，实测 rms 0.01713→0.01748、maxdiff 0.4969→0.3855）。
 - RK3588 中范围 direct-offset LUT（`Conv2dAttrs::silu_direct_mid`，Q9，
   第 60 轮，实机验证）：在默认 Q10（~64）与宽表 Q8（~256）之间增加 Q9 表
   `kSiluDirectMidLut`（LO 表存 `(SiLU+0.3125)*512`，LE 表存 `0.3125*512`，
@@ -214,24 +215,26 @@
   0/256 mismatch，最大误差 0.00098；`c3_direct_mid`（compact 64×64×3→16）
   为 0/65536 mismatch，最大误差 0.0029。host API 在 bias 上自动加内部平移；
   raw compact API 仍要求调用方加 `Device::conv_silu_bias_shift()`。
-  yolo 对 compact C=3 stem（layer 0）是否启用 mid 表 direct 由**模型权重的
-  最坏情况上界**决定：模型输入已归一化到 [0,1]，因此每个输出通道的预激活
-  最大值不超过 `bias + sum(正的输入权重)`；只有全通道上界 ≤126（给 Q9 的
-  约 128 上限留出 offset 与舍入余量）时才走 direct。实测上界：yolo11n 88.7、
-  yolo26n 94.2、yolov8n 72.3、yolov8s 124.8、best 104.3（启用）；
-  yolo11s 231.2、yolo26s 653.1（保持两段式）。这是对任意合法归一化输入的
-  保证，而不是按测试图或通道数挑选。12 张测试图上已启用模型 layer 0 实测
-  最大分别为 70.5/77.5/59.7/70.8/86.0，同样低于 128。启用后 7 模型统计
+  yolo 对 compact C=3 stem（layer 0）是否启用 direct 以及选哪张表由**模型
+  权重的最坏情况上界**决定：模型输入已归一化到 [0,1]，因此每个输出通道的
+  预激活最大值不超过 `bias + sum(正的输入权重)`；全通道上界 ≤126 用 Q9
+  mid（给约 128 上限留出 offset/舍入余量），≤252 用 Q8 wide（给约 256 上限
+  留余量），否则保持两段式。实测上界：yolo11n 88.7、yolo26n 94.2、yolov8n
+  72.3、yolov8s 124.8、best 104.3（Q9 mid）；yolo11s 231.2（Q8 wide）；
+  yolo26s 653.1（两段式）。这是对任意合法归一化输入的保证，而不是按测试图
+  或通道数挑选。12 张测试图上已启用模型 layer 0 实测最大分别为
+  70.5/77.5/59.7/70.8/86.0（落入各自表范围）。启用后 7 模型统计
   （rms/maxdiff）：best 0.01148/0.1252、yolo11n 0.04781/1.08、
-  yolo11s 0.01713/0.4969、yolo26n 0.03290/0.6747、yolo26s 0.04927/1.143、
+  yolo11s 0.01748/0.3855、yolo26n 0.03290/0.6747、yolo26s 0.04927/1.143、
   yolov8n 0.01914/0.4615、yolov8s 0.01914/0.8143；整体 rms 均值从 0.02908
-  降到 0.02812。带降温 3 轮正反配对（相对 round59/round60）：yolo11n
-  1.037×/0.966×、yolo26n 1.032×/0.977×、yolov8n 1.035×/0.965×、best
-  1.036×/0.961×、yolov8s 1.028×/0.961×，约快 3%～4%；上界不满足的
-  yolo11s/yolo26s 不变。
+  降到 0.02817。带降温 3 轮正反配对：yolo11n 1.037×/0.966×、yolo26n
+  1.032×/0.977×、yolov8n 1.035×/0.965×、best 1.036×/0.961×、yolov8s
+  1.028×/0.961×（相对 round59/round60），yolo11s 1.018×/0.970×（相对
+  round61），约快 2%～4%；上界超过 252 的 yolo26s 不变。
 - RK3588 compact C=3 direct-offset SiLU（`conv2d_compact_c3`，实机验证）：
   `encode_conv_compact_c3_public` 现在接受 `silu_direct_offset` /
-  `silu_direct_wide`，沿用 dense direct 的 DPU 格式与 LUT 配置。原始
+  `silu_direct_mid` / `silu_direct_wide`，沿用 dense direct 的 DPU 格式与
+  LUT 配置。原始
   compact API 直接接收已打包的 bias 缓冲，因此调用方需要先给 bias 加上
   `Device::conv_silu_bias_shift()`（RK3588 为 100）；该函数由 host-weight
   API 内部自动应用。`c3_direct_s2`（20×16×3→16 k3s2）与
@@ -241,7 +244,8 @@
   （约 2%～4%），但 yolo26s 的 rms 从 0.049 升到 0.0758、max diff
   从 1.143 升到 1.707（layer 0 有 293 个激活超过 64 被窄表饱和；改用宽表
   后 rms 仍为 0.0755，说明主要是直接写 FP16+offset 的量化代价），
-  yolo11n 的 rms 反而略降到 0.0455；因跨模型精度代价不一致，yolo 暂不启用。
+  yolo11n 的 rms 反而略降到 0.0455；因跨模型精度代价不一致，最初未启用，
+  round60 起改为按上面的最坏情况上界选择 mid/wide 表后启用。
 - RK3588 fused conv residual Add（`Program::conv2d_add`，实机验证）：dense
   卷积（groups=1，C=8 或 C%16==0，N%8==0，不走输入通道分块，且不是
   direct-offset SiLU）可把残差 Add 融合进卷积提交。这不是硬件 EW 融合：
