@@ -333,7 +333,10 @@
   原先的全张量平方 Mul。`scale/2` 因子折入 Exp2 LUT 的 BN 索引乘数
   （`DPU 0x4068` 高 16 位，默认 `fp16(2596)`；改为 `fp16(2596*scale/2)`，由
   `ActivationJob::lut_bn_mul` 传入），因此不再产生 `scale/2` 全张量 Mul 阶段；
-  该乘数不是正有限 FP16 时回退到原 Mul。`C=400,H=400,scale=0.176777` 三核路径最大误差约
+  该乘数不是正有限 FP16 时回退到原 Mul。Softmax 的 Exp2 输入恒为 `x-max <= 0`，
+  但 `x-max` 恰为 +0 的元素会走 LO 边界，因此 round71 把 Exp2 LUT loader 改为
+  写完整 LE 表并只写 `LO[0]` 一项（共 514 项，原 1026 项）；数值与完整双表
+  逐位一致，loader 寄存器写减半。`C=400,H=400,scale=0.176777` 三核路径最大误差约
   1.4e-5（scale=2 约 9.8e-5），2 核/串行回退约 1.1e-4；
   H=4/8/12/20 也通过。特征布局只依赖 H*W，因此 shift Add、可选 scale Mul、
   Exp2 LUT 和 Div 等整行 EW/LUT 任务改用 H=1,W=h 的宽行几何（物理内存与

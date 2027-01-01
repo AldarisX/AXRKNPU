@@ -31,7 +31,8 @@ Conv2dChannelPlan conv2d_channel_plan(const Conv2dJob& job);
 
 // Shared DPU helpers.
 void append_lut_loader(Program& program, std::uint64_t scratch_address,
-                       const std::uint32_t tables[2][513]);
+                       const std::uint32_t tables[2][513],
+                       bool le_only = false);
 // Convert an FP32 [C/4][H][W][4] intermediate to an FP16 [C/8][H][W][8]
 // feature. `plane_rows` is the full plane height when the task covers a
 // spatial row band (`h` then names the band's rows); zero means h is full.

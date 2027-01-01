@@ -146,8 +146,12 @@ std::vector<std::uint64_t> build_sigmoid_body(std::uint64_t input,
 
 }  // namespace
 
+// le_only is for the softmax Exp2 table whose inputs are always <= 0.  It
+// loads the full LE table and only the LO[0] boundary entry (the +0 input
+// selects the LO side), halving the register writes with identical results.
 void append_lut_loader(Program& program, std::uint64_t scratch_address,
-                       const std::uint32_t tables[2][kLutEntries]) {
+                       const std::uint32_t tables[2][kLutEntries],
+                       bool le_only) {
     if (scratch_address == 0 || scratch_address >= kAddressLimit) {
         throw Error(ErrorCode::Unsupported,
                     "RK3588 LUT loader scratch address is outside the 32-bit window");
@@ -183,7 +187,9 @@ void append_lut_loader(Program& program, std::uint64_t scratch_address,
     for (std::uint32_t table = 0; table < 2u; ++table) {
         body.push_back(encode_register(kTargetDpu, 0x4100,
                                        (2u | table) << 16));
-        for (std::uint32_t i = 0; i < kLutEntries; ++i) {
+        const std::uint32_t entries =
+            (le_only && table == 1u) ? 1u : kLutEntries;
+        for (std::uint32_t i = 0; i < entries; ++i) {
             body.push_back(encode_register(kTargetDpu, 0x4104,
                                            tables[table][i]));
         }

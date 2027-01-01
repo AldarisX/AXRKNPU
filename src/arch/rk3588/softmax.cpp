@@ -762,7 +762,7 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
         // activation has already loaded the same Exp2 table.
         for (const Buffer& output : outputs) {
             append_lut_loader(program, BufferAccess::dma_address(output),
-                              exp2_lut::kStorage.values);
+                              exp2_lut::kStorage.values, true);
         }
         for (std::size_t i = 0; i < channel_bands.size(); ++i) {
             ActivationJob activation;
@@ -778,7 +778,7 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
     } else {
         ProgramAccess::state(program).job_flags = 1u;
         append_lut_loader(program, BufferAccess::dma_address(exp_buf),
-                          exp2_lut::kStorage.values);
+                          exp2_lut::kStorage.values, true);
         ActivationJob activation;
         activation.input = &shifted_half;
         activation.output = &exp_buf;
