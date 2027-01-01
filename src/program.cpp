@@ -540,8 +540,8 @@ void Program::submit() {
             cached.command_bytes = layout.command_bytes;
             cached.task_count = count;
         }
-        Buffer commands = cached.commands;
-        Buffer task_descriptors = cached.descriptors;
+        const Buffer& commands = cached.commands;
+        const Buffer& task_descriptors = cached.descriptors;
 
         const std::uint64_t command_dma = detail::BufferAccess::dma_address(commands);
         const std::uint64_t task_dma = detail::BufferAccess::dma_address(task_descriptors);
@@ -551,18 +551,16 @@ void Program::submit() {
                         "submission buffers do not fit the 32-bit command window");
         }
 
-        std::vector<std::uint64_t> command_words;
         if (!reuse_cache) {
-            command_words.assign(layout.command_bytes / sizeof(std::uint64_t), 0);
-        }
-        std::vector<detail::RknpuTask> descriptors;
-        if (!reuse_cache) descriptors.resize(count);
-        for (std::size_t pos = 0; pos < count; ++pos) {
-            const RawTask& task = state_->tasks[slice.order[pos]];
-            const std::size_t word_offset =
-                layout.chunk_offsets[pos] / sizeof(std::uint64_t);
-            if (!reuse_cache) {
-                std::memcpy(command_words.data() + word_offset, task.body.data(),
+            std::vector<std::uint64_t> command_words(
+                layout.command_bytes / sizeof(std::uint64_t), 0);
+            std::vector<detail::RknpuTask> descriptors(count);
+            for (std::size_t pos = 0; pos < count; ++pos) {
+                const RawTask& task = state_->tasks[slice.order[pos]];
+                const std::size_t word_offset =
+                    layout.chunk_offsets[pos] / sizeof(std::uint64_t);
+                std::memcpy(command_words.data() + word_offset,
+                            task.body.data(),
                             task.body.size() * sizeof(std::uint64_t));
                 std::uint64_t* tail =
                     command_words.data() + word_offset + task.body.size();
@@ -591,9 +589,7 @@ void Program::submit() {
                 tail[3] = detail::encode_register(pc.target_pc,
                                                   pc.reg_operation_enable,
                                                   task.op_enable);
-            }
 
-            if (!reuse_cache) {
                 detail::RknpuTask& descriptor = descriptors[pos];
                 descriptor.flags = task.flags;
                 descriptor.op_idx = task.op_idx;
@@ -606,9 +602,6 @@ void Program::submit() {
                 descriptor.regcfg_offset = 0;
                 descriptor.regcmd_addr = command_dma + layout.chunk_offsets[pos];
             }
-        }
-
-        if (!reuse_cache) {
             commands.write(command_words.data(),
                            command_words.size() * sizeof(std::uint64_t));
             task_descriptors.write(descriptors.data(),
