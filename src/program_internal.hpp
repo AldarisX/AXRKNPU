@@ -126,6 +126,13 @@ struct ProgramAccess {
     // a slice whose final task is a PPU, which costs about 100 ms. Keep the
     // next operator serial in that case and let a later operator parallelize.
     static bool can_begin_parallel(Program& program);
+    // True while a parallel batch or an operator parallel group is open; a
+    // library encoder must not start its own batch in that state.
+    static bool batch_or_group_open(Program& program) {
+        const ProgramState& program_state = state(program);
+        return program_state.batch_open ||
+               program_state.active_parallel_group != 0u;
+    }
     // Return the 32-bit DMA address of a lazily allocated scratch buffer with
     // at least slots*slot_bytes bytes. Kept on ProgramState so the buffer
     // lives as long as the Program.

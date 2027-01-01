@@ -885,8 +885,8 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     bool serial_lut_pending = false;
     std::uint32_t lut_conv_index = 0;
 
-    auto emit_band_tasks = [&]() {
-    for (std::size_t bi = 0; bi < plan.bands.size(); ++bi) {
+    auto emit_band_tasks = [&](std::size_t band_begin, std::size_t band_end) {
+    for (std::size_t bi = band_begin; bi < band_end; ++bi) {
         const Band& band = plan.bands[bi];
         const std::uint64_t band_in_ptr =
             compact_c3
@@ -1004,6 +1004,50 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     // the row width is a multiple of four.
     const bool band_alignment_ok =
         plan.bands.size() == 1u || wout % 4u == 0u;
+    // Legacy SiLU convolutions with many spatial bands normally run one
+    // FP32->FP16 conversion task per band.  Group contiguous bands into one
+    // lane per core and convert the whole lane's row range once at the end of
+    // that lane: the lanes stay independent (disjoint output rows) so the
+    // Program merges them into one slice with a chain per core, while the
+    // conversion task count drops from one per band to one per core (for
+    // example yolo's 640x640 C=3 stem: 40 conversions -> 3).
+    if (legacy_silu && !has_residual && can_parallel_direct &&
+        tiles.size() == 1u && plan.bands.size() >= 8u &&
+        parallel_cores >= 2u &&
+        !ProgramAccess::batch_or_group_open(program) &&
+        ProgramAccess::can_begin_parallel(program)) {
+        const std::uint32_t lanes = std::min<std::uint32_t>(
+            parallel_cores, static_cast<std::uint32_t>(plan.bands.size()));
+        const bool saved_can_parallel = can_parallel;
+        program.begin_parallel_batch();
+        for (std::uint32_t lane = 0; lane < lanes; ++lane) {
+            const std::size_t bi0 =
+                static_cast<std::size_t>(lane) * plan.bands.size() / lanes;
+            const std::size_t bi1 =
+                static_cast<std::size_t>(lane + 1u) * plan.bands.size() / lanes;
+            program.begin_batch_lane();
+            can_parallel = true;
+            parallel_lut_prefix = true;
+            lut_prefix_limit = 1u;
+            lut_conv_index = 0u;
+            emit_band_tasks(bi0, bi1);
+            const Band& first = plan.bands[bi0];
+            const Band& last = plan.bands[bi1 - 1u];
+            const std::uint32_t out_start = first.out_start;
+            const std::uint32_t out_rows =
+                last.out_start + last.out_rows - out_start;
+            const std::uint64_t row_offset =
+                static_cast<std::uint64_t>(out_start) * wout * 16u;
+            append_fp32_to_fp16_convert(
+                program, intermediate, intermediate_addr + row_offset,
+                *job.output, output_addr + row_offset, out_rows, wout,
+                job.cout, hout);
+            program.end_batch_lane();
+        }
+        program.end_parallel_batch();
+        can_parallel = saved_can_parallel;
+        return;
+    }
     // Round-robin assignment puts conversion i on the same core as
     // convolution i only when the number of tasks between the convolution
     // block and the conversion block is a multiple of the core count.  A few
@@ -1118,7 +1162,7 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
 
     if (can_parallel) {
         ParallelScope parallel_scope(program);
-        emit_band_tasks();
+        emit_band_tasks(0u, plan.bands.size());
         if (fuse_convert) {
             for (std::uint32_t pad = 0; pad < pad_tasks; ++pad) emit_pad();
             if (conv_regions.size() != task_count) {
@@ -1195,7 +1239,7 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
             }
         }
     } else {
-        emit_band_tasks();
+        emit_band_tasks(0u, plan.bands.size());
         if (serial_lut_pending) {
             ProgramAccess::state(program).core0_lut = silu_lut_ptr;
         }

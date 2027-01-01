@@ -138,6 +138,20 @@
   其余切片不变；相对 round53 的带降温 3 轮正反配对中位数为 yolo26s
   1.016×/0.980×、yolov8s 1.004×/0.987×、yolo11n 1.009×/0.997×，约 0.5%～1.5%；
   7 模型 CPU 对比统计与 round53 完全一致。
+- RK3588 多 band legacy SiLU 的分组转换（第 56 轮，实机验证）：未启用
+  direct-offset 的 SiLU 卷积仍写 FP32 中间缓冲并追加 FP32→FP16 转换任务；
+  当卷积有至少 8 个空间 band、单个输出通道 tile、无 residual、可并行且当前
+  不在并行批次/并行组内时，把连续 band 均分给最多 3 个 Program 并行批次
+  lane：每个 lane 顺序执行自己的卷积任务，最后只发**一个**覆盖该 lane 全部
+  输出行的转换任务（而不是每个 band 一个）。yolo 的 640×640 C=3 stem 因此
+  从 80 个任务（40 卷积 + 40 转换 + 2 填充）降到 43 个，layer 1 从 30 个
+  任务降到 18 个；三个 lane 由 Program 的合并批次按链长分配到一个核，
+  仍是一次提交一个切片。`batch_silu`（320×320×16→32 k3s2，15 band，
+  3 lane）0/819200 mismatch，最大误差 0.00195；7 模型 CPU 对比统计与
+  round55 完全一致。相对 round55 的带降温 3 轮配对：yolo26s 约
+  1.007×/0.980×（快 1%～2%），yolo11n 约 0.986×/1.000×（基本持平）。
+  阈值降到 4 band 的试验反而慢约 0.5%（小 batch 的屏障/合并开销大于少掉的
+  转换任务），因此保留 8 band 门槛。
 - RK3588 direct-offset SiLU（host-weight 卷积 API，实机验证）：对满足
   `silu=true`、无 residual、非 scaled 且 `conv2d_channel_plan` 不要求输入
   通道分块的卷积，`Conv2dAttrs::silu_direct_offset` 让卷积任务直接写 FP16
@@ -526,6 +540,7 @@ ctest --test-dir build --output-on-failure
   input_offset、depthwise、256→256 通道 tile，全部 0 mismatch（最大误差约
   0.003）。另新增 `raw_direct_offset_wide`（宽表 0..300 偏置扫描）以及
   compact C=3 direct 的 `c3_direct_s2`、`c3_direct_banded`。新增
+  `batch_silu`（320×320×16→32 k3s2，15 band/3 lane 的分组转换路径）以及
   `raw_direct_offset_add_chain`（direct+normal 经 Add 后接
   padded SiLU conv）与 `raw_direct_offset_pool_concat`（direct 经 MaxPool
   与 Concat 后接 conv），最大误差分别约 0.001 与 0.00035。新增

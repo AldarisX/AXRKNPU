@@ -1226,6 +1226,7 @@ int main(int argc, char** argv) {
         ok = run_case(device, "c3_s2_w16", 20, 16, 3, 16, 3, 2, 1, false, true, true) && ok;
         ok = run_case(device, "c3_s2_w16s1", 16, 16, 3, 16, 3, 2, 1, false, false, true) && ok;
         ok = run_case(device, "c3_banded", 128, 128, 3, 16, 3, 1, 1, false, true, true) && ok;
+        ok = run_case(device, "batch_silu", 320, 320, 16, 32, 3, 2, 1, false, true, false, false, 0) && ok;
         ok = run_case(device, "c3_direct_s2", 20, 16, 3, 16, 3, 2, 1, false, true, true, false, 0, true) && ok;
         ok = run_case(device, "c3_direct_banded", 64, 64, 3, 16, 3, 1, 1, false, true, true, false, 0, true) && ok;
         if (!ok) return 1;
