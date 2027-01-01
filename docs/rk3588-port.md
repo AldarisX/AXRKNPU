@@ -289,6 +289,18 @@
   strip 并带 notch；Upsample 支持 `[C][H][W]` 的多通道形状。Upsample 按
   8 通道组生成独立 DPU 任务；当组数大于 1 且 PPU 边界允许时，这些任务
   进入同一个并行组分配到多核。
+- RK3588 SPPF MaxPool 链（yolo.cpp，round69）：SPPF 的三次连续 5×5
+  stride-1 pad-2 MaxPool 按最大池化的结合律等价于 5×5、9×9、13×13 三个
+  零填充窗口。yolo.cpp 对同形状的三连 MaxPool 链只启用 C≥256 的 SPPF：
+  一条 lane 计算 `y1=pool5(x)`、`y2=pool5(y1)`；另一条 lane 由输入直接
+  计算 `y3=pool13(x)=pool6(pool8(x))`（`pool8` 用上下/左右 3、4 的非对称
+  填充保持尺寸，`pool6` 用 3、2 的填充），两条 lane 合并到一个并行批次。
+  每条 lane 末尾加一个 8×1×4 的极小 EW Add 尾任务，避免合并切片以 PPU
+  结尾而触发清理复位。C=128 的模型实测无收益，保持原三级链；
+  `YOLO_RKNPU_FUSE_MAXPOOL=0` 可关闭。7 模型 CPU 对比统计与 round67
+  完全一致；C=256 的 yolo11s/yolo26s/yolov8s 在两组 5 轮带降温正反配对
+  中总体约快 0.2%～0.4%。本轮新增 `plan_maxpool_chain`/
+  `lower_maxpool_chain`，并保留等价的逐节点 MaxPool 回退路径。
 - RK3588 Sigmoid/SiLU/ReLU（实机验证）：Sigmoid 使用 LUT loader + DPU
   LUT 任务；SiLU 由 Sigmoid + 逐元素 Mul 组合，或卷积融合路径中的
   LUT loader + FP32 中间缓冲 + FP32→FP16 convert（host-weight 卷积也可用
