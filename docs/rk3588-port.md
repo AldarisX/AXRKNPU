@@ -383,10 +383,16 @@
 - RK3588 并行批次（`Program::begin_parallel_batch`/`begin_batch_lane`/
   `end_batch_lane`/`end_parallel_batch`，实机验证）：一个 `Program` 内可声明
   多条互相独立的 lane，`submit()` 按序号合并各 lane 的调度切片：把该序号上
-  各 lane 的每核任务链作为一个独立链，按链的任务数从长到短贪心分配到当前
-  负载最小的核（最多硬件核数；单核串行 lane 因此能分散到不同核；各链内部
-  顺序与 LUT 重载不变），合并切片末尾只做一个屏障。切片数量不同的 lane 在较短 lane 耗尽后自然退出；切片末尾是
+  各 lane 的每核任务链作为一个独立链，从长到短贪心分配到当前负载最小的核
+  （最多硬件核数；单核串行 lane 因此能分散到不同核；各链内部顺序与 LUT
+  重载不变），合并切片末尾只做一个屏障。round67 起支持任务代价提示：conv
+  任务记录输入+权重+输出字节估计，合并切片内所有任务都带代价时按链的总
+  代价做 LPT，否则整体退回按任务数分配（因此 attention 等混合批次仍保持
+  原有行为）。切片数量不同的 lane 在较短 lane 耗尽后自然退出；切片末尾是
   需要驱动复位的 PPU 任务时不合并；少于两条非空 lane 的批次按常规提交。
+  7 模型 CPU 统计与 round65 完全一致；带降温 3 轮正反配对（相对 round65）：
+  yolo11n 1.034×/0.984×、yolo26s 1.016×/0.986×、yolo11s 1.016×/0.985×，
+  约快 1.5%～3%。
   `begin_batch_lane`/`end_parallel_batch` 会清除 `core0_lut` 跟踪，保证合并
   重排后后续串行 LUT 用户重新装表。yolo.cpp 的 attention 把每个 head 的 q
   分支（qT、QK、softmax、probsT）和 v 分支（vT、vF2N、vPack）拆成独立

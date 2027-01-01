@@ -431,6 +431,18 @@ void build_conv_task(Program& program, const Conv2dJob& job,
     task.int_mask = 0x300u;
     task.int_clear = 0x1ffffu;
     task.op_enable = task.enable_mask;
+    const double input_bytes =
+        static_cast<double>(band.in_rows) * job.w *
+        (compact_c3 ? 3.0 : static_cast<double>(cin_task)) * 2.0;
+    const double weight_bytes =
+        depthwise
+            ? static_cast<double>(cout_task) * taps * 2.0
+            : static_cast<double>(cout_task) *
+                  (compact_c3 ? 8.0 : static_cast<double>(cin_task)) *
+                  taps * 2.0;
+    const double output_bytes =
+        static_cast<double>(aligned_n) * band.out_rows * wout * 2.0;
+    task.cost = std::max(1.0, input_bytes + weight_bytes + output_bytes);
     ProgramAccess::append(program, std::move(task));
 }
 

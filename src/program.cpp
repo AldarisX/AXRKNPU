@@ -389,13 +389,28 @@ void Program::submit() {
                         const CoreRange* range = nullptr;
                     };
                     std::vector<ChainRef> chains;
+                    std::vector<double> chain_cost;
                     std::size_t total = 0;
+                    bool all_costed = true;
                     for (std::size_t l : participants) {
                         const JobSlice& lane_slice = lanes[l][k];
                         for (const CoreRange& range : lane_slice.ranges) {
                             chains.push_back(ChainRef{&lane_slice, &range});
                             total += range.count;
+                            double cost = 0.0;
+                            for (std::uint32_t q = 0; q < range.count; ++q) {
+                                const double c = state_->tasks[
+                                    lane_slice.order[range.start + q]].cost;
+                                if (c <= 0.0) all_costed = false;
+                                cost += c;
+                            }
+                            chain_cost.push_back(cost);
                         }
+                    }
+                    if (!all_costed) {
+                        for (std::size_t ci = 0; ci < chains.size(); ++ci)
+                            chain_cost[ci] =
+                                static_cast<double>(chains[ci].range->count);
                     }
                     const std::size_t cores = std::min<std::size_t>(
                         max_cores, std::max<std::size_t>(1u, chains.size()));
@@ -409,17 +424,16 @@ void Program::submit() {
                         chain_order[i] = i;
                     std::stable_sort(chain_order.begin(), chain_order.end(),
                                      [&](std::size_t a, std::size_t b) {
-                                         return chains[a].range->count >
-                                                chains[b].range->count;
+                                         return chain_cost[a] > chain_cost[b];
                                      });
                     std::vector<std::vector<std::size_t>> assigned(cores);
-                    std::vector<std::size_t> load(cores, 0u);
+                    std::vector<double> load(cores, 0.0);
                     for (std::size_t ci : chain_order) {
                         std::size_t best = 0;
                         for (std::size_t core = 1; core < cores; ++core)
                             if (load[core] < load[best]) best = core;
                         assigned[best].push_back(ci);
-                        load[best] += chains[ci].range->count;
+                        load[best] += chain_cost[ci];
                     }
                     JobSlice merged;
                     merged.order.reserve(total);

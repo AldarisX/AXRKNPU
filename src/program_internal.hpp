@@ -29,6 +29,10 @@ struct RawTask {
     // example: a job ending in a PPU task wedges the next job unless the core
     // is reset first. Only the final task's flag is acted on.
     bool reset_after_submit = false;
+    // Relative resource estimate used only to balance independent chains in a
+    // parallel batch.  Encoders that can estimate work (currently Conv) set
+    // it; unset tasks force count-based balancing for the whole merged slice.
+    double cost = 0.0;
 };
 
 struct TaskBatchLane {
