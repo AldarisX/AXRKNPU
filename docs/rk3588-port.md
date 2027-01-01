@@ -186,6 +186,12 @@
   （producers/consumers）：
   best 48/59、yolo11n 64/82、yolo11s 64/82、yolo26n 71/94、yolo26s 71/94、
   yolov8n 49/60、yolov8s 49/60。`YOLO_RKNPU_DIRECT_SILU=0` 可整体关闭。
+  direct 表的 LE 半区是常数 offset（mid/wide 同）；把 `LUT_LE_START/LE_END`
+  设为 0 后，负索引走零斜率 underflow 并从 `LE[0]` 取常量值，因此每个 direct
+  任务只需写 `LE[0]` 1 项加 LO 513 项（共 515 项，原为 1026 项）；legacy 表
+  仍写满两表。`raw_direct_offset_silu/mid/wide` 的偏置扫描已包含
+  `-1000/-80` 极端输入；相对 round63 的带降温 5 轮正反配对：yolo11n
+  1.006×/0.987×、yolo26s 1.011×/1.003×，约 0.5%～1%。
   代价是零点附近 FP16 量化分辨率（约 2^-12）：7 模型 CPU 对比总体 rms 由
   0.02715 增至 0.02908，max diff 由 1.796 降至 1.247（best 0.175→0.113、
   yolo11n 0.327→1.247、yolo11s 0.950→0.497、yolo26n 0.805→0.810、
@@ -585,7 +591,8 @@ ctest --test-dir build --output-on-failure
   `raw_direct_offset_dwdirect` 等两层至四层补偿链；覆盖 padding、
   input_offset、depthwise、256→256 通道 tile，全部 0 mismatch（最大误差约
   0.003）。另新增 `raw_direct_offset_wide`（宽表 0..300 偏置扫描）、
-  `raw_direct_offset_mid`（Q9 表 0..150 偏置扫描），以及 compact C=3 direct 的
+  `raw_direct_offset_mid`（Q9 表 0..150 偏置扫描），两者都含 -1000/-80
+  的 LE underflow 检查，以及 compact C=3 direct 的
   `c3_direct_s2`、`c3_direct_banded`、`c3_direct_mid`（Q9）。新增
   `batch_silu`（320×320×16→32 k3s2，15 band/3 lane 的分组转换路径）以及
   `raw_direct_offset_add_chain`（direct+normal 经 Add 后接

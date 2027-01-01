@@ -327,7 +327,7 @@ bool run_direct_offset_wide_case(Device& device) {
     std::vector<float> in((size_t)C * H * W, 0.0f);
     std::vector<float> wt((size_t)N * C * K * K, 0.0f);
     const float bias_values[N] = {
-        0.0f, 1.0f, 8.0f, 30.0f, 40.0f, 60.0f, 64.0f, 70.0f,
+        -1000.0f, -80.0f, 8.0f, 30.0f, 40.0f, 60.0f, 64.0f, 70.0f,
         100.0f, 120.0f, 150.0f, 180.0f, 200.0f, 220.0f, 250.0f, 300.0f};
     std::vector<float> bias(bias_values, bias_values + N);
     Tensor input = device.create_feature_tensor(
@@ -376,7 +376,7 @@ bool run_direct_offset_mid_case(Device& device) {
     std::vector<float> in((size_t)C * H * W, 0.0f);
     std::vector<float> wt((size_t)N * C * K * K, 0.0f);
     const float bias_values[N] = {
-        0.0f, 1.0f, 8.0f, 30.0f, 40.0f, 60.0f, 64.0f, 70.0f,
+        -1000.0f, -80.0f, 8.0f, 30.0f, 40.0f, 60.0f, 64.0f, 70.0f,
         80.0f, 90.0f, 100.0f, 110.0f, 120.0f, 127.0f, 128.0f, 150.0f};
     std::vector<float> bias(bias_values, bias_values + N);
     Tensor input = device.create_feature_tensor(

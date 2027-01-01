@@ -256,7 +256,13 @@ void build_conv_task(Program& program, const Conv2dJob& job,
         for (std::uint32_t table = 0; table < 2u; ++table) {
             body.push_back(encode_register(kTargetDpu, 0x4100,
                                            (2u | table) << 16));
-            for (std::uint32_t i = 0; i < 513u; ++i) {
+            // Direct SiLU tables have a constant LE half (offset only); with
+            // LE_START=LE_END=0 every negative index takes the zero-slope
+            // underflow extrapolation from LE[0], so only that entry is
+            // loaded.  The legacy table is not constant and keeps all 513.
+            const std::uint32_t entries =
+                (table == 0u && direct_silu) ? 1u : 513u;
+            for (std::uint32_t i = 0; i < entries; ++i) {
                 body.push_back(encode_register(kTargetDpu, 0x4104,
                                                lut[table][i]));
             }
@@ -376,7 +382,7 @@ void build_conv_task(Program& program, const Conv2dJob& job,
         if (silu) {
             if (reg == 0x4108) value = 0x68u;
             else if (reg == 0x410c) value = 0x50500u;
-            else if (reg == 0x4110) value = 0xffffc000u;
+            else if (reg == 0x4110) value = direct_silu ? 0u : 0xffffc000u;
             else if (reg == 0x411c) value = 0x4000u;
             else if (reg == 0x4128) {
                 value = direct_silu ? 0x00010000u : 0x40320000u;
