@@ -326,6 +326,16 @@
   卷积（无 FP32 中间缓冲）在 PPU 之后
   被阻塞时也通过 `lut_scratch` 插入一个微型 DPU copy 桥接任务，使其
   task_count≥2 的并行计划不再退化为串行（SPPF.cv2 512→256 1×1）。
+- 提交侧缓存：`Program::submit` 在命令/描述符缓存命中（同一 Program、
+  generation 未变）时跳过每片的任务描述符重写与 mem-sync，只保留 submit
+  ioctl；yolo 每帧 58（yolo11n）/98（yolo26s）个切片因此少掉同样次数的
+  descriptor 写入和同步 ioctl。7 模型 CPU 对比统计不变（best 0.01186/0.1133；
+  yolo11n 0.05044/1.247；yolo11s 0.01713/0.4969；yolo26n 0.03712/0.8095；
+  yolo26s 0.04927/1.143；yolov8n 0.02063/0.3834；yolov8s 0.01711/0.6268）。
+  带降温 3 轮正反配对（相对 round52；正序 A=round52/B=round53，>1 为
+  round53 快）：yolo11n 1.014×/0.989×、yolo26s 1.000×/0.972×、yolov8s
+  1.013×/0.990×，约 1%～2%。全量 ctest 37/37（77.3 s），yolo ctest 5/5
+  （0.42 s）。
 - 通道原子写越界修复：卷积任务会写入对齐后的完整通道原子（dense 16、
   depthwise 32；例如 depthwise C=80 的 16 通道尾 tile 实际写 32 通道）。
   `Device::create_feature_tensor` 因此在逻辑字节数之外预留到 32 通道对齐

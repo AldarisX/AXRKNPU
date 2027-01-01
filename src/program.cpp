@@ -552,7 +552,8 @@ void Program::submit() {
         if (!reuse_cache) {
             command_words.assign(layout.command_bytes / sizeof(std::uint64_t), 0);
         }
-        std::vector<detail::RknpuTask> descriptors(count);
+        std::vector<detail::RknpuTask> descriptors;
+        if (!reuse_cache) descriptors.resize(count);
         for (std::size_t pos = 0; pos < count; ++pos) {
             const RawTask& task = state_->tasks[slice.order[pos]];
             const std::size_t word_offset =
@@ -589,25 +590,28 @@ void Program::submit() {
                                                   task.op_enable);
             }
 
-            detail::RknpuTask& descriptor = descriptors[pos];
-            descriptor.flags = task.flags;
-            descriptor.op_idx = task.op_idx;
-            descriptor.enable_mask = task.enable_mask;
-            descriptor.int_mask = task.int_mask;
-            descriptor.int_clear = task.int_clear;
-            descriptor.int_status = 0;
-            descriptor.regcfg_amount =
-                static_cast<std::uint32_t>(task.body.size());
-            descriptor.regcfg_offset = 0;
-            descriptor.regcmd_addr = command_dma + layout.chunk_offsets[pos];
+            if (!reuse_cache) {
+                detail::RknpuTask& descriptor = descriptors[pos];
+                descriptor.flags = task.flags;
+                descriptor.op_idx = task.op_idx;
+                descriptor.enable_mask = task.enable_mask;
+                descriptor.int_mask = task.int_mask;
+                descriptor.int_clear = task.int_clear;
+                descriptor.int_status = 0;
+                descriptor.regcfg_amount =
+                    static_cast<std::uint32_t>(task.body.size());
+                descriptor.regcfg_offset = 0;
+                descriptor.regcmd_addr = command_dma + layout.chunk_offsets[pos];
+            }
         }
 
         if (!reuse_cache) {
             commands.write(command_words.data(),
                            command_words.size() * sizeof(std::uint64_t));
+            task_descriptors.write(descriptors.data(),
+                                   descriptors.size() *
+                                       sizeof(detail::RknpuTask));
         }
-        task_descriptors.write(descriptors.data(),
-                               descriptors.size() * sizeof(detail::RknpuTask));
 
         detail::RknpuSubmit submit{};
         submit.flags = state_->job_flags;

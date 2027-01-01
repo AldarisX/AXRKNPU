@@ -98,7 +98,7 @@ RK3588 的 `amount_scale=2`、12 个 CBUF bank 和 3 个核心来自公开资料
 1. 每个任务生成 `body + 4` 个 PC tail word。
 2. 任务之间用 `PcChainSpec` 提供的目标/寄存器地址连接；`PC_REGISTER_AMOUNTS` 按 `amount_scale` 计算。
 3. 命令块按 `chunk_alignment` 对齐，任务描述符记录 `regcmd_addr`。
-4. 提交前对命令缓冲、任务描述符和本程序引用的所有缓冲执行 `MEM_SYNC(0x1)`，把 CPU 侧修改 clean 到设备视图；提交后对引用缓冲执行 `MEM_SYNC(0x2)`，使 CPU 读回看到 NPU 写入。
+4. 提交前对命令缓冲、任务描述符和本程序引用的所有缓冲执行 `MEM_SYNC(0x1)`，把 CPU 侧修改 clean 到设备视图；提交后对引用缓冲执行 `MEM_SYNC(0x2)`，使 CPU 读回看到 NPU 写入。命令和任务描述符按切片缓存：同一 `Program` 的 generation 未变时（`reuse_cache`）直接复用已提交过的缓存缓冲，不再重写描述符或对它做一次 mem-sync，只更新本次必需的状态。
 5. `submit.core_mask` 对串行任务使用 profile 的 `default_core_mask`（RK3588 为 `1`）；并行任务组按可用核数使用 `0x3` 或 `0x7`，并按驱动的 `subcore_task[]` 布局（1/2 核用槽位 0..1，3 核用槽位 2..4）填写每个核的任务区间。
 6. Job 级提交 flags 由 `ProgramState::job_flags` 决定（默认 PC+ping-pong `0x5`）；RK356x 的 SiLU 融合图需要 PC-only `0x1`，由架构编码器在追加 LUT loader 任务时设置。
 7. 若最后一个任务带有后端标记的 `reset_after_submit`（当前是 RK356x PPU 池化任务），提交成功后会通过驱动的 action flags `6` 执行一次复位。原因是以 PPU 结尾的 job 完成后，下一个非 PPU job 会挂起；同一 job 内 PPU 后接 DPU/卷积任务则不需要该复位。该清理只作用于最后一个任务，属于后端行为，不放进通用算子编码逻辑。
