@@ -33,6 +33,17 @@ Conv2dChannelPlan conv2d_channel_plan(const Conv2dJob& job);
 void append_lut_loader(Program& program, std::uint64_t scratch_address,
                        const std::uint32_t tables[2][513],
                        bool le_only = false);
+// Linear LUT table used by the per-channel bias generator: q(u) = 16384 +
+// u/2 - margin over u in [-16384,16384], fed with -max. The margin keeps the
+// fused Exp2 LUT input strictly negative after truncation.
+const std::uint32_t (*linear_bias_lut())[513];
+// Convert an FP16 [C][1][1] vector holding -rowmax to a compact FP32 [C]
+// vector y[c] = input[c] * K - margin*scale, where K = lut_bn_mul * 0.5 *
+// scale. The task loads the linear table inline before its DPU wake word.
+void append_linear_bias_task(Program& program, const Buffer& input,
+                             const Buffer& output, std::uint32_t c,
+                             std::uint16_t lut_bn_mul, std::uint32_t scale,
+                             std::int32_t offset);
 // Convert an FP32 [C/4][H][W][4] intermediate to an FP16 [C/8][H][W][8]
 // feature. `plane_rows` is the full plane height when the task covers a
 // spatial row band (`h` then names the band's rows); zero means h is full.

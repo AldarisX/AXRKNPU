@@ -443,6 +443,30 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
     const std::uint16_t exp_bn_exp = exp_bn_bits & 0x7c00u;
     const bool use_lut_bn = exp_bn_exp != 0u && exp_bn_exp != 0x7c00u;
     const bool scale_half = !use_lut_bn && half != 0x3c00u;
+    // Fuse the row-max shift into the Exp2 LUT's BN stage. The PPU row max
+    // is FP16, while the BN NRDMA per-channel operand is FP32. A linear LUT
+    // converts the max vector to -max*K (plus a small safety margin) in FP32
+    // on the device; each band then feeds that vector to its Exp LUT task.
+    const float exp_bn_value = arch::f16_to_f32(exp_bn_bits);
+    // S=64 keeps the generated bias within a useful range for attention
+    // scores while maintaining sub-1e-4 softmax error.
+    constexpr std::uint32_t bias_scale = 64u;
+    const float bias_scale_f = static_cast<float>(bias_scale);
+    const std::uint16_t bias_lut_bn_bits =
+        arch::f32_to_f16(exp_bn_value * (2.0f / bias_scale_f));
+    const float bias_lut_bn_value = arch::f16_to_f32(bias_lut_bn_bits);
+    const bool bias_lut_ok =
+        exp_bn_value > 0.0f && exp_bn_value <= 65504.0f &&
+        bias_lut_bn_bits != 0u &&
+        bias_lut_bn_value >= 6.103515625e-5f &&
+        bias_lut_bn_value * (0.5f * bias_scale_f) == exp_bn_value;
+    const bool fuse_exp_shift = job.fuse_exp_shift && use_lut_bn && fused_max &&
+        bias_lut_ok && channel_bands.size() == 3u &&
+        max_plan_has_padding(max_plan);
+    const std::int32_t bias_offset =
+        -16384 * static_cast<std::int32_t>(bias_scale);
+    std::vector<Buffer> fused_neg_max_views;
+    std::vector<Buffer> fused_bias;
     std::unique_ptr<ParallelScope> shared_scope;
     if (fused_max) {
         shared_scope = std::make_unique<ParallelScope>(program);
@@ -474,7 +498,6 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
             }
             max_current = next;
         }
-
         Buffer zero_vec = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
         {
             std::vector<std::uint16_t> zeros(c, 0u);
@@ -495,23 +518,32 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
             sub.op = ElementwiseOp::Sub;
             encode_elementwise(program, sub);
         }
-
-        shifted = alloc_raw(feature_bytes);
-        for (const ChannelBand& band : channel_bands) {
-            Buffer input =
-                feature_view(*job.input, band.c0, band.ct, h);
-            Buffer neg = vector_view(neg_max, band.c0, band.ct);
-            Buffer output = feature_view(shifted, band.c0, band.ct, h);
-            ElementwiseJob add;
-            add.input_a = &input;
-            add.input_b = &neg;
-            add.output = &output;
-            add.h = 1u;
-            add.w = h;
-            add.c = band.ct;
-            add.op = ElementwiseOp::Add;
-            add.broadcast_b = true;
-            encode_elementwise(program, add);
+        if (fuse_exp_shift) {
+            for (const ChannelBand& band : channel_bands) {
+                fused_neg_max_views.push_back(
+                    feature_view(neg_max, band.c0, band.ct, 1u));
+                fused_bias.push_back(alloc_raw(std::max<std::uint64_t>(
+                    static_cast<std::uint64_t>(band.ct) * 4u, 4096u)));
+            }
+            shifted = *job.input;
+        } else {
+            shifted = alloc_raw(feature_bytes);
+            for (const ChannelBand& band : channel_bands) {
+                Buffer input =
+                    feature_view(*job.input, band.c0, band.ct, h);
+                Buffer neg = vector_view(neg_max, band.c0, band.ct);
+                Buffer output = feature_view(shifted, band.c0, band.ct, h);
+                ElementwiseJob add;
+                add.input_a = &input;
+                add.input_b = &neg;
+                add.output = &output;
+                add.h = 1u;
+                add.w = h;
+                add.c = band.ct;
+                add.op = ElementwiseOp::Add;
+                add.broadcast_b = true;
+                encode_elementwise(program, add);
+            }
         }
         if (scale_half) {
             Buffer half_vec = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
@@ -758,11 +790,22 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
         if (!shared_scope) {
             exp_scope = std::make_unique<ParallelScope>(program);
         }
-        // All loaders precede the activation tasks so every core that runs an
-        // activation has already loaded the same Exp2 table.
-        for (const Buffer& output : outputs) {
-            append_lut_loader(program, BufferAccess::dma_address(output),
-                              exp2_lut::kStorage.values, true);
+        if (fuse_exp_shift) {
+            for (std::size_t i = 0; i < channel_bands.size(); ++i) {
+                append_linear_bias_task(program, fused_neg_max_views[i], fused_bias[i],
+                                        channel_bands[i].ct, bias_lut_bn_bits,
+                                        bias_scale, bias_offset);
+            }
+        }
+        // The fused path loads its Exp2 table inline in each activation task
+        // (the preceding bias task loads the linear table before the same
+        // core's Exp task). The generic path keeps separate loaders so every
+        // core loads the table before the activation tasks.
+        if (!fuse_exp_shift) {
+            for (const Buffer& output : outputs) {
+                append_lut_loader(program, BufferAccess::dma_address(output),
+                                  exp2_lut::kStorage.values, true);
+            }
         }
         for (std::size_t i = 0; i < channel_bands.size(); ++i) {
             ActivationJob activation;
@@ -773,6 +816,11 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
             activation.c = channel_bands[i].ct;
             activation.op = ActivationOp::Exp;
             activation.lut_bn_mul = use_lut_bn ? exp_bn_bits : 0u;
+            if (fuse_exp_shift) {
+                activation.bn_bias = &fused_bias[i];
+                activation.lut_table = exp2_lut::kStorage.values;
+                activation.lut_le_only = true;
+            }
             append_activation_task(program, activation);
         }
     } else {

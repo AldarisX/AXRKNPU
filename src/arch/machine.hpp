@@ -250,6 +250,11 @@ struct SoftmaxJob {
     // Positive input scale folded into the Exp stage: computes
     // softmax(scale * input) along H without materialising a scaled tensor.
     float scale = 1.0f;
+    // Optional bounded-range fast path: fuse the row-max shift into the Exp
+    // LUT's BN stage via a device-generated FP32 per-channel bias. Requires
+    // the caller to guarantee the row maxima fit the linear LUT range; the
+    // generic softmax leaves this false.
+    bool fuse_exp_shift = false;
 };
 
 enum class ActivationOp {
@@ -269,6 +274,12 @@ struct ActivationJob {
     // fp16(2596) mapping; 0 keeps the default.  RK3588 uses it to fold a
     // scalar input scale into the Exp2 LUT instead of a broadcast Mul.
     uint16_t lut_bn_mul = 0;
+    // Optional compact FP32 per-channel BN ALU operand, added in the LUT
+    // index domain before the LUT. RK3588 reads this operand through NRDMA.
+    const Buffer* bn_bias = nullptr;
+    // Optional inline LUT table load before the activation's DPU wake word.
+    const std::uint32_t (*lut_table)[513] = nullptr;
+    bool lut_le_only = false;
 };
 
 struct MachineProfile {

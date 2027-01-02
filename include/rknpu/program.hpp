@@ -215,7 +215,12 @@ public:
     // depthwise-conv row-sum reductions. `scale` (> 0) computes
     // softmax(scale * input) by folding the factor into the Exp pre-scale;
     // the default is 1.
-    void softmax(const Tensor& input, const Tensor& output, float scale = 1.0f);
+    // `fuse_exp_shift` selects the bounded-range fast path: it generates a
+    // per-channel FP32 shift on the device and fuses it into the Exp LUT,
+    // removing the full shift pass. The caller must ensure the row maxima fit
+    // the linear LUT range; the default false keeps the range-unlimited path.
+    void softmax(const Tensor& input, const Tensor& output, float scale = 1.0f,
+                 bool fuse_exp_shift = false);
     // Multiply a Feature by a scalar. The scalar is converted to FP16 and
     // applied through the per-channel broadcast Mul path, so C%16==0 is
     // required (used for attention score scaling).

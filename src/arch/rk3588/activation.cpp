@@ -144,7 +144,50 @@ std::vector<std::uint64_t> build_sigmoid_body(std::uint64_t input,
     return body;
 }
 
+void prepend_lut_table(std::vector<std::uint64_t>& body,
+                       const std::uint32_t (*table)[513], bool le_only) {
+    std::vector<std::uint64_t> prelude;
+    prelude.reserve(4u + 514u);
+    for (std::uint32_t tid = 0; tid < 2u; ++tid) {
+        prelude.push_back(encode_register(kTargetDpu, 0x4100u,
+                                          (2u | tid) << 16));
+        const std::uint32_t entries =
+            (le_only && tid == 1u) ? 1u : 513u;
+        for (std::uint32_t i = 0; i < entries; ++i) {
+            prelude.push_back(encode_register(kTargetDpu, 0x4104u,
+                                              table[tid][i]));
+        }
+    }
+    body.insert(body.begin(), prelude.begin(), prelude.end());
+}
+
 }  // namespace
+
+namespace {
+
+// Linear bias LUT for the negated row max: over the hardware index
+// u in [-16384,16384], q(u) = 16384 + u/2 - 2. The input is -max, so u <= 0
+// and only the LE table is needed; the table slope is +0.5. The generated
+// bias is -max*K - 2*scale, which keeps the fused Exp2 LUT input strictly
+// negative even after integer truncation.
+struct LinearBiasTable {
+    std::uint32_t values[2][513];
+    LinearBiasTable() {
+        for (std::int32_t i = 0; i < 513; ++i) {
+            const std::int32_t u_le = -16384 + 32 * i;
+            const std::int32_t u_lo = 32 * i;
+            values[0][i] = static_cast<std::uint32_t>(16384 + u_le / 2 - 2);
+            values[1][i] = static_cast<std::uint32_t>(16384 + u_lo / 2 - 2);
+        }
+    }
+};
+
+}  // namespace
+
+const std::uint32_t (*linear_bias_lut())[513] {
+    static const LinearBiasTable table;
+    return table.values;
+}
 
 // le_only is for the softmax Exp2 table whose inputs are always <= 0.  It
 // loads the full LE table and only the LO[0] boundary entry (the +0 input
@@ -201,6 +244,54 @@ void append_lut_loader(Program& program, std::uint64_t scratch_address,
         ProgramAccess::state(program).core0_lut =
             static_cast<const void*>(tables);
     }
+}
+
+void append_linear_bias_task(Program& program, const Buffer& input,
+                             const Buffer& output, std::uint32_t c,
+                             std::uint16_t lut_bn_mul, std::uint32_t scale,
+                             std::int32_t offset) {
+    if (c == 0u || c % 8u != 0u || c > 4096u || lut_bn_mul == 0u) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "RK3588 linear bias task shape or LUT multiplier is invalid");
+    }
+    if (!input.valid() || !output.valid()) {
+        throw Error(ErrorCode::InvalidState,
+                    "RK3588 linear bias task buffers are not valid");
+    }
+    constexpr std::uint64_t kLimit = std::uint64_t{1} << 32;
+    const std::uint64_t in_addr = BufferAccess::dma_address(input);
+    const std::uint64_t out_addr = BufferAccess::dma_address(output);
+    if (in_addr == 0u || out_addr == 0u ||
+        in_addr + static_cast<std::uint64_t>(c) * 2u > kLimit ||
+        out_addr + static_cast<std::uint64_t>(c) * 4u > kLimit ||
+        input.size_bytes() < static_cast<std::uint64_t>(c) * 2u ||
+        output.size_bytes() < static_cast<std::uint64_t>(c) * 4u) {
+        throw Error(ErrorCode::Unsupported,
+                    "RK3588 linear bias task buffer is outside the 32-bit window");
+    }
+    // build_sigmoid_body takes an FP16 Feature input and produces the LUT
+    // output. Prepend the linear table access writes before the DPU wake
+    // word, so the bias task loads its own table instead of requiring a
+    // separate loader task.
+    std::vector<std::uint64_t> body = build_sigmoid_body(
+        in_addr, out_addr, 1u, 1u, c, lut_bn_mul);
+    prepend_lut_table(body, linear_bias_lut(), true);
+    // Override the output format and geometry for the compact FP32 vector:
+    // C2=4, size_e=1, two surfaces per pixel, q*scale + offset. The linear
+    // table slope is +0.5 q/index, so set the LE underflow slope (scale
+    // 0x4000, shift 15) for max values beyond the table.
+    body.push_back(encode_register(kTargetDpu, 0x4010u, 0xa8000002u));
+    body.push_back(encode_register(kTargetDpu, 0x4050u, 0x126u));
+    body.push_back(encode_register(kTargetDpu, 0x4024u, 16u));
+    body.push_back(encode_register(kTargetDpu, 0x40c0u, 32u));
+    body.push_back(encode_register(kTargetDpu, 0x4084u, scale & 0xffffu));
+    body.push_back(encode_register(kTargetDpu, 0x4080u,
+                                   static_cast<std::uint32_t>(offset)));
+    body.push_back(encode_register(kTargetDpu, 0x4120u, 0x4000u));
+    body.push_back(encode_register(kTargetDpu, 0x4124u, 0x0fu));
+    ProgramAccess::retain(program, input);
+    ProgramAccess::retain(program, output);
+    ProgramAccess::append(program, base_task(std::move(body), 0x18u));
 }
 
 void append_fp32_to_fp16_convert(Program& program,
@@ -338,13 +429,32 @@ void append_activation_impl(Program& program, const ActivationJob& job,
                             const ActivationAddresses& addresses) {
     ProgramAccess::retain(program, *job.input);
     ProgramAccess::retain(program, *job.output);
-    ProgramAccess::append(
-        program,
-        base_task(build_sigmoid_body(addresses.input, addresses.output, job.h,
-                                     job.w, job.c,
-                                     job.lut_bn_mul != 0u ? job.lut_bn_mul
-                                                          : 0x6912u),
-                  0x18u));
+    std::vector<std::uint64_t> body = build_sigmoid_body(
+        addresses.input, addresses.output, job.h, job.w, job.c,
+        job.lut_bn_mul != 0u ? job.lut_bn_mul : 0x6912u);
+    if (job.lut_table != nullptr) {
+        prepend_lut_table(body, job.lut_table, job.lut_le_only);
+    }
+    if (job.bn_bias != nullptr) {
+        if (!job.bn_bias->valid()) {
+            throw Error(ErrorCode::InvalidState,
+                        "RK3588 activation BN bias buffer is not valid");
+        }
+        const std::uint64_t bias_addr = BufferAccess::dma_address(*job.bn_bias);
+        if (bias_addr == 0u ||
+            bias_addr + static_cast<std::uint64_t>(job.c) * 4u >= kAddressLimit) {
+            throw Error(ErrorCode::Unsupported,
+                        "RK3588 activation BN bias buffer is outside the 32-bit window");
+        }
+        // BN ALU source = NRDMA data use 1 (per-channel FP32).
+        body.push_back(encode_register(kTargetDpu, 0x4060u, 0x20140u));
+        body.push_back(encode_register(kTargetDpu, 0x4064u, 0u));
+        body.push_back(encode_register(kTargetDpuRdma, 0x5028u, 2u));
+        body.push_back(encode_register(kTargetDpuRdma, 0x502cu,
+                                       static_cast<std::uint32_t>(bias_addr)));
+        ProgramAccess::retain(program, *job.bn_bias);
+    }
+    ProgramAccess::append(program, base_task(std::move(body), 0x18u));
 }
 
 }  // namespace

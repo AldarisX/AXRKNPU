@@ -20,7 +20,7 @@ using rknpu::Shape;
 using rknpu::Tensor;
 
 bool run_case(Device& device, const char* name, unsigned c, unsigned h,
-              float scale, unsigned core_limit = 0) {
+              float scale, unsigned core_limit = 0, bool fuse_shift = false) {
     const std::size_t elements = static_cast<std::size_t>(c) * h;
     std::vector<float> input(elements);
     for (std::size_t i = 0; i < elements; ++i) {
@@ -34,7 +34,7 @@ bool run_case(Device& device, const char* name, unsigned c, unsigned h,
     device.write_feature(tin, input);
     Program program(device);
     if (core_limit != 0) program.set_core_limit(core_limit);
-    program.softmax(tin, tout, scale);
+    program.softmax(tin, tout, scale, fuse_shift);
     program.submit();
     const std::vector<float> got = device.read_feature(tout);
     int mismatches = 0;
@@ -94,6 +94,9 @@ int main() {
         ok = run_case(device, "attn_c400h400", 400, 400, 0.176777f) && ok;
         ok = run_case(device, "attn_c400h400_scale2", 400, 400, 2.0f) && ok;
         ok = run_case(device, "attn_c400h400_2core", 400, 400, 0.176777f, 2) && ok;
+        ok = run_case(device, "attn_c400h400_fused", 400, 400, 0.176777f, 0, true) && ok;
+        ok = run_case(device, "attn_c400h400_fused_scale2", 400, 400, 2.0f, 0, true) && ok;
+        ok = run_case(device, "attn_c400h400_fused_2core", 400, 400, 0.176777f, 2, true) && ok;
         if (!ok) return 1;
         std::printf("RK3588 Softmax tests: ok\n");
         return 0;

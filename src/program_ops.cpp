@@ -1288,7 +1288,8 @@ void Program::scale(const Tensor& input, float scalar, const Tensor& output) {
     architecture_of(*this).encode_elementwise(*this, job);
 }
 
-void Program::softmax(const Tensor& input, const Tensor& output, float scale) {
+void Program::softmax(const Tensor& input, const Tensor& output, float scale,
+                      bool fuse_exp_shift) {
     const FeatureDims in = require_feature(input, "softmax input");
     const FeatureDims out = require_feature(output, "softmax output");
     if (in.c != out.c || in.h != out.h || in.w != out.w) {
@@ -1309,6 +1310,7 @@ void Program::softmax(const Tensor& input, const Tensor& output, float scale) {
     job.c = in.c;
     job.h = in.h;
     job.scale = scale;
+    job.fuse_exp_shift = fuse_exp_shift;
     architecture_of(*this).encode_softmax(*this, job);
 }
 
