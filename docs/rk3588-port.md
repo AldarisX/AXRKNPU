@@ -461,6 +461,35 @@
     与更早 round77 基线相比最大框坐标偏差约 0.97 px（归一化约 0.11%），
     最小匹配 IoU 0.981、平均 ≥0.999，置信度最大差约 0.0021。新增 RK3588
     回归用例覆盖 4/2/1 head、padding/non-padding 以及 C=T=64/400 形状。
+  - 合并转置分阶段与后续否决方案（本轮进一步实测）：C=T=400、stride=416、
+    4 head 下合并转置合计中位约 0.945 ms，其中 F2N 约 0.382 ms、B 打包约
+    0.214 ms、identity MatMul 约 0.348 ms。尝试把 native-A identity 的 A
+    预留从 4 个 CBUF bank 提高到 6 个以把 M tile 从 3 降到 2，结果 native-A
+    在只剩 2 个权重 bank 时输出错误（流式 B 读取约需 4 个权重 bank）；
+    normal-A identity 用 6 个数据/2 个权重 bank 数值正确但整体约 1.30 ms，
+    明显更慢，故保留 4-bank native-A 计划。去掉每 head 的 16 通道 stride
+    padding（stride=400）只让整个合并转置快 1.3–2.2%，不采用。F2N 的 chunk
+    数在交替 A/B 下 3 个最优（2 个/1 个更慢）。在 F2N lane 内追加 per-head
+    B 打包与合并打包耗时相同（±0.3%），保留合并打包。DPU LUT 在同一 core
+    的后续任务间确实保持（串行探针验证），但 12 个 band 任务重复写 LUT
+    prelude 的总成本仅约 0.015 ms，跨任务共享不值得复杂化。B 广播/EW 操作数
+    必须是紧凑 [C] 向量，无法直接从 4 像素求和外 feature 读取第 0 行，行
+    gather 不能省。V 转置跨 head 合并只快约 1%。B/EW 融合逐 query 缩放仍受
+    DPU 通道轴限制（8 个 query lane 在通道轴、32 个 query 分布在宽度轴）。
+  - attention PE 按 head 拆分（yolo.cpp 实现）：attention 的 position-
+    encoding 是 3×3 depthwise conv（C=nh*hd，hd=64）；原来先把各 head 的 V
+    通道 concat 成 vflat 再做一次 C=nh*hd 卷积。新路径在 PE 只消费 vflat、
+    为普通 depthwise 且 hd%32==0 等条件满足时，不再做 concat，每个 head 在
+    V 通道视图上做一次 C=hd 的 depthwise conv，并在第一批中作为独立 lane
+    与 q/v lane 并行；vflat 节点改为由各 head 的 V 视图组成的 Pieces，保持
+    get/--dump-node 可读。算子探针（3 核，仅 PE 部分）：nh=4 从
+    concat+PE 0.111 ms 降到按 head PE 0.049 ms（约 2.3×），nh=2 从
+    0.160 ms 降到 0.078 ms（约 2.05×）。30 张图检测的框坐标与改动前基线
+    完全一致（差 0、匹配 IoU 1）。6 轮配对噪声较大；12 轮端到端配对
+    （A=改动前、B=新，>1 为更快）为 yolo11n 1.000/1.002×、yolo11s
+    1.008/1.019×、yolo26n 1.061/1.086×、yolo26s 1.006/1.024×（中位/平均）。
+    若把 per-head PE 追加在 v lane 末尾会退化（yolo11n 约 0.97×），因此
+    必须作为独立 lane 放在第一批开头。
 - RK3588 Feature↔normal / transpose / MatMul B 打包（实机验证）：
   feature_to_normal 和 normal_to_feature 在硬件转置任务可用时使用
   DPU-only task（perm `[0,1,3,2]`：Feature `[C][T]` 视为 C=8、H=C/8、W=T，
@@ -779,10 +808,11 @@ ctest --test-dir build --output-on-failure
    上完成（QK^T、Softmax、PV、layout、B 打包），qB 打包与 v 的 K 尾拷贝已
    消除。实测 yolo26s 每个 attention 块中 probs 转置约 0.9 ms（已由跨 head
    合并 identity MatMul 降低 4–6%），softmax 融合组约 0.5 ms，PV 1×1
-   conv 约 0.16 ms；端到端收益仍在噪声中。HCT 内启用 EW 缩放、跨 head 列
-   拼接转置和 head 合并均已实测不可行或不占优；后续候选包括把 softmax 除法
-   融合进 B 打包/转置（需新的 EW 兼容性验证）、减少 HCT 任务数，或继续优化
-   PV 输入与 V 的打包路径。
+   conv 约 0.16 ms。attention 的 PE depthwise 已改为按 head 拆分并去掉
+   vflat concat，算子约 2.1–2.3×，12 轮模型级配对为中性到约 8% 提升。
+   HCT 内启用 EW 缩放、跨 head 列拼接转置、head 合并和 V 转置合并均已实测
+   不可行或不占优；后续候选包括把 softmax 除法融合进 B 打包/转置（需新的
+   EW 兼容性验证）、减少 HCT 任务数，或继续优化 PV 输入与 V 的打包路径。
    仍可补齐广播 Sub、normal-A 非 32 倍数 K、Softmax 非 4 倍数 H。通道分块、
    权重打包和尺寸查询已经收进库的 host-weight `Program::conv2d` 与 `Device`
    接口，yolo.cpp 中不再保留 SoC 分支。
