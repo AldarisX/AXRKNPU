@@ -314,10 +314,47 @@ std::vector<ChannelBand> make_channel_bands(std::uint32_t c) {
     const std::uint32_t units = c / 8u;
     const std::uint32_t count = std::min<std::uint32_t>(3u, units);
     if (count < 2u) return bands;
-    std::uint32_t c0 = 0;
+    std::vector<std::uint32_t> split(count);
     for (std::uint32_t i = 0; i < count; ++i) {
-        const std::uint32_t u =
-            units / count + (i < units % count ? 1u : 0u);
+        split[i] = units / count + (i < units % count ? 1u : 0u);
+    }
+    // The depthwise row-sum convolution is not valid for a channel tile
+    // whose count is 24 mod 32 (observed on hardware for C = 24/56/88/120).
+    // For the three-band path choose an almost-balanced partition whose
+    // unit counts avoid that residue. C=400 (17,17,16) is unchanged.
+    if (count == 3u) {
+        auto bad = [](std::uint32_t u) { return u % 4u == 3u; };
+        if (bad(split[0]) || bad(split[1]) || bad(split[2])) {
+            const std::uint32_t base = units / 3u;
+            std::uint32_t best_cost = static_cast<std::uint32_t>(-1);
+            std::uint32_t best[3] = {split[0], split[1], split[2]};
+            const std::uint32_t lo = base > 6u ? base - 6u : 1u;
+            for (std::uint32_t a = lo; a <= base + 6u; ++a) {
+                for (std::uint32_t b = lo; b <= base + 6u; ++b) {
+                    if (a + b + 1u > units) continue;
+                    const std::uint32_t d = units - a - b;
+                    if (d == 0u || bad(a) || bad(b) || bad(d)) continue;
+                    const std::uint32_t hi =
+                        std::max(a, std::max(b, d));
+                    const std::uint32_t lv =
+                        std::min(a, std::min(b, d));
+                    const std::uint32_t cost = hi - lv;
+                    if (cost < best_cost) {
+                        best_cost = cost;
+                        best[0] = a;
+                        best[1] = b;
+                        best[2] = d;
+                    }
+                }
+            }
+            if (best_cost != static_cast<std::uint32_t>(-1)) {
+                std::sort(best, best + 3, std::greater<std::uint32_t>());
+                split.assign(best, best + 3);
+            }
+        }
+    }
+    std::uint32_t c0 = 0;
+    for (std::uint32_t u : split) {
         bands.push_back(ChannelBand{c0, u * 8u});
         c0 += u * 8u;
     }
@@ -444,27 +481,14 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
     const bool use_lut_bn = exp_bn_exp != 0u && exp_bn_exp != 0x7c00u;
     const bool scale_half = !use_lut_bn && half != 0x3c00u;
     // Fuse the row-max shift into the Exp2 LUT's BN stage. The PPU row max
-    // is FP16, while the BN NRDMA per-channel operand is FP32. A linear LUT
-    // converts the max vector to -max*K (plus a small safety margin) in FP32
-    // on the device; each band then feeds that vector to its Exp LUT task.
-    const float exp_bn_value = arch::f16_to_f32(exp_bn_bits);
-    // S=64 keeps the generated bias within a useful range for attention
-    // scores while maintaining sub-1e-4 softmax error.
-    constexpr std::uint32_t bias_scale = 64u;
-    const float bias_scale_f = static_cast<float>(bias_scale);
-    const std::uint16_t bias_lut_bn_bits =
-        arch::f32_to_f16(exp_bn_value * (2.0f / bias_scale_f));
-    const float bias_lut_bn_value = arch::f16_to_f32(bias_lut_bn_bits);
-    const bool bias_lut_ok =
-        exp_bn_value > 0.0f && exp_bn_value <= 65504.0f &&
-        bias_lut_bn_bits != 0u &&
-        bias_lut_bn_value >= 6.103515625e-5f &&
-        bias_lut_bn_value * (0.5f * bias_scale_f) == exp_bn_value;
+    // is FP16; the EW Sub produces -max, and the bias task multiplies it by
+    // the Exp2 index scale K in FP32 and adds a small negative margin. The
+    // resulting FP32 per-channel vector feeds the Exp LUT's BN NRDMA operand,
+    // so the LUT sees exp(scale*(x - max)) without a full shift pass.
     const bool fuse_exp_shift = job.fuse_exp_shift && use_lut_bn && fused_max &&
-        bias_lut_ok && channel_bands.size() == 3u &&
-        max_plan_has_padding(max_plan);
-    const std::int32_t bias_offset =
-        -16384 * static_cast<std::int32_t>(bias_scale);
+        channel_bands.size() == 3u && max_plan_has_padding(max_plan);
+    const std::uint16_t bias_mul_bits = exp_bn_bits;
+    constexpr float kBiasMargin = -128.0f;
     std::vector<Buffer> fused_neg_max_views;
     std::vector<Buffer> fused_bias;
     std::unique_ptr<ParallelScope> shared_scope;
@@ -792,15 +816,15 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
         }
         if (fuse_exp_shift) {
             for (std::size_t i = 0; i < channel_bands.size(); ++i) {
-                append_linear_bias_task(program, fused_neg_max_views[i], fused_bias[i],
-                                        channel_bands[i].ct, bias_lut_bn_bits,
-                                        bias_scale, bias_offset);
+                append_bn_bias_task(program, fused_neg_max_views[i], fused_bias[i],
+                                    channel_bands[i].ct, bias_mul_bits,
+                                    kBiasMargin);
             }
         }
-        // The fused path loads its Exp2 table inline in each activation task
-        // (the preceding bias task loads the linear table before the same
-        // core's Exp task). The generic path keeps separate loaders so every
-        // core loads the table before the activation tasks.
+        // The fused path writes the FP32 shift before each band's Exp task
+        // and loads the Exp2 table inline in that activation task. The generic
+        // path keeps separate loaders so every core loads the table before the
+        // activation tasks.
         if (!fuse_exp_shift) {
             for (const Buffer& output : outputs) {
                 append_lut_loader(program, BufferAccess::dma_address(output),

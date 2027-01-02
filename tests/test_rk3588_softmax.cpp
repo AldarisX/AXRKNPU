@@ -97,6 +97,10 @@ int main() {
         ok = run_case(device, "attn_c400h400_fused", 400, 400, 0.176777f, 0, true) && ok;
         ok = run_case(device, "attn_c400h400_fused_scale2", 400, 400, 2.0f, 0, true) && ok;
         ok = run_case(device, "attn_c400h400_fused_2core", 400, 400, 0.176777f, 2, true) && ok;
+        ok = run_case(device, "attn_c256h400", 256, 400, 0.176777f) && ok;
+        ok = run_case(device, "attn_c256h400_fused", 256, 400, 0.176777f, 0, true) && ok;
+        ok = run_case(device, "attn_c368h400", 368, 400, 0.176777f) && ok;
+        ok = run_case(device, "attn_c368h400_fused", 368, 400, 0.176777f, 0, true) && ok;
         if (!ok) return 1;
         std::printf("RK3588 Softmax tests: ok\n");
         return 0;

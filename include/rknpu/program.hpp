@@ -215,10 +215,10 @@ public:
     // depthwise-conv row-sum reductions. `scale` (> 0) computes
     // softmax(scale * input) by folding the factor into the Exp pre-scale;
     // the default is 1.
-    // `fuse_exp_shift` selects the bounded-range fast path: it generates a
-    // per-channel FP32 shift on the device and fuses it into the Exp LUT,
-    // removing the full shift pass. The caller must ensure the row maxima fit
-    // the linear LUT range; the default false keeps the range-unlimited path.
+    // `fuse_exp_shift` selects the fast path: it generates a per-channel FP32
+    // shift on the device and fuses it into the Exp LUT, removing the full
+    // shift pass. It requires the 3-core fused shape (C >= 96, H >= 16) and a
+    // max plan with zero padding; the default false keeps the generic path.
     void softmax(const Tensor& input, const Tensor& output, float scale = 1.0f,
                  bool fuse_exp_shift = false);
     // Multiply a Feature by a scalar. The scalar is converted to FP16 and

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -163,32 +164,6 @@ void prepend_lut_table(std::vector<std::uint64_t>& body,
 
 }  // namespace
 
-namespace {
-
-// Linear bias LUT for the negated row max: over the hardware index
-// u in [-16384,16384], q(u) = 16384 + u/2 - 2. The input is -max, so u <= 0
-// and only the LE table is needed; the table slope is +0.5. The generated
-// bias is -max*K - 2*scale, which keeps the fused Exp2 LUT input strictly
-// negative even after integer truncation.
-struct LinearBiasTable {
-    std::uint32_t values[2][513];
-    LinearBiasTable() {
-        for (std::int32_t i = 0; i < 513; ++i) {
-            const std::int32_t u_le = -16384 + 32 * i;
-            const std::int32_t u_lo = 32 * i;
-            values[0][i] = static_cast<std::uint32_t>(16384 + u_le / 2 - 2);
-            values[1][i] = static_cast<std::uint32_t>(16384 + u_lo / 2 - 2);
-        }
-    }
-};
-
-}  // namespace
-
-const std::uint32_t (*linear_bias_lut())[513] {
-    static const LinearBiasTable table;
-    return table.values;
-}
-
 // le_only is for the softmax Exp2 table whose inputs are always <= 0.  It
 // loads the full LE table and only the LO[0] boundary entry (the +0 input
 // selects the LO side), halving the register writes with identical results.
@@ -246,17 +221,16 @@ void append_lut_loader(Program& program, std::uint64_t scratch_address,
     }
 }
 
-void append_linear_bias_task(Program& program, const Buffer& input,
-                             const Buffer& output, std::uint32_t c,
-                             std::uint16_t lut_bn_mul, std::uint32_t scale,
-                             std::int32_t offset) {
-    if (c == 0u || c % 8u != 0u || c > 4096u || lut_bn_mul == 0u) {
+void append_bn_bias_task(Program& program, const Buffer& input,
+                         const Buffer& output, std::uint32_t c,
+                         std::uint16_t bn_mul_bits, float margin) {
+    if (c == 0u || c % 8u != 0u || c > 4096u || bn_mul_bits == 0u) {
         throw Error(ErrorCode::InvalidArgument,
-                    "RK3588 linear bias task shape or LUT multiplier is invalid");
+                    "RK3588 BN bias task shape or multiplier is invalid");
     }
     if (!input.valid() || !output.valid()) {
         throw Error(ErrorCode::InvalidState,
-                    "RK3588 linear bias task buffers are not valid");
+                    "RK3588 BN bias task buffers are not valid");
     }
     constexpr std::uint64_t kLimit = std::uint64_t{1} << 32;
     const std::uint64_t in_addr = BufferAccess::dma_address(input);
@@ -267,28 +241,21 @@ void append_linear_bias_task(Program& program, const Buffer& input,
         input.size_bytes() < static_cast<std::uint64_t>(c) * 2u ||
         output.size_bytes() < static_cast<std::uint64_t>(c) * 4u) {
         throw Error(ErrorCode::Unsupported,
-                    "RK3588 linear bias task buffer is outside the 32-bit window");
+                    "RK3588 BN bias task buffer is outside the 32-bit window");
     }
-    // build_sigmoid_body takes an FP16 Feature input and produces the LUT
-    // output. Prepend the linear table access writes before the DPU wake
-    // word, so the bias task loads its own table instead of requiring a
-    // separate loader task.
     std::vector<std::uint64_t> body = build_sigmoid_body(
-        in_addr, out_addr, 1u, 1u, c, lut_bn_mul);
-    prepend_lut_table(body, linear_bias_lut(), true);
-    // Override the output format and geometry for the compact FP32 vector:
-    // C2=4, size_e=1, two surfaces per pixel, q*scale + offset. The linear
-    // table slope is +0.5 q/index, so set the LE underflow slope (scale
-    // 0x4000, shift 15) for max values beyond the table.
+        in_addr, out_addr, 1u, 1u, c, bn_mul_bits);
+    std::uint32_t margin_bits = 0;
+    std::memcpy(&margin_bits, &margin, sizeof(margin_bits));
     body.push_back(encode_register(kTargetDpu, 0x4010u, 0xa8000002u));
     body.push_back(encode_register(kTargetDpu, 0x4050u, 0x126u));
     body.push_back(encode_register(kTargetDpu, 0x4024u, 16u));
     body.push_back(encode_register(kTargetDpu, 0x40c0u, 32u));
-    body.push_back(encode_register(kTargetDpu, 0x4084u, scale & 0xffffu));
-    body.push_back(encode_register(kTargetDpu, 0x4080u,
-                                   static_cast<std::uint32_t>(offset)));
-    body.push_back(encode_register(kTargetDpu, 0x4120u, 0x4000u));
-    body.push_back(encode_register(kTargetDpu, 0x4124u, 0x0fu));
+    body.push_back(encode_register(kTargetDpu, 0x4084u, 1u));
+    body.push_back(encode_register(kTargetDpu, 0x4080u, 0u));
+    body.push_back(encode_register(kTargetDpu, 0x4088u, 0u));
+    body.push_back(encode_register(kTargetDpu, 0x4070u, 0x383u));
+    body.push_back(encode_register(kTargetDpu, 0x4064u, margin_bits));
     ProgramAccess::retain(program, input);
     ProgramAccess::retain(program, output);
     ProgramAccess::append(program, base_task(std::move(body), 0x18u));

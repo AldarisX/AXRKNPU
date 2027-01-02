@@ -374,26 +374,34 @@
   5×5 二维行求和（H=400 为 2 级）在每条带的 depthwise 阶段保持单任务时，同样
   按同一并行组执行。
 - RK3588 高性能 Softmax 快速路径（`Program::softmax(..., fuse_exp_shift=true)`，实机验证）：
-  面向 attention 的有界分数，把行 max 平移融合进 Exp2 LUT 的 BN 阶段。PPU 行
-  max（≥0）先由现有 EW Sub 取负得到紧凑 `-max`；再用一个线性 LUT 的 DPU-only
-  任务生成紧凑 FP32 `[C]` 偏置：线性表 `q(u)=16384+u/2-2`（LE 斜率 +0.5，
-  `u=-max*K`），输出格式 FP32、C2=4、size_e=1、`SURFACE_ADD=2×plane`、
-  `out=q*64+offset`，输出即 `-max*K-2*64`；`K` 为 Exp2 的 BN 索引乘数。该偏置
-  经 BN 的 NRDMA 逐通道 FP32 操作数（`BN_CFG=0x20140`、`NRDMA_DATA_USE=1`）
-  加到 Exp2 索引域，Exp2 LUT 直接算 `exp(scale*(x-max))`，删除原先的 shift Add
-  全张量 pass；线性表加载内联到偏置任务的 DPU wake word 之前，Exp2 表加载也
-  内联到 Exp2 激活任务，避免额外的 loader 任务。仅当 3 核融合、`C>=96`、
-  `H>=16`、max 计划带 padding（保证 max≥0）、BN 乘数可精确缩放且调用方显式
-  传入 `fuse_exp_shift=true` 时启用；通用 `Program::softmax` 默认 false，仍走
-  原路径。`C=400,H=400` 三核实测最大误差：scale=0.176777 约 4.75e-6（原
-  1.43e-5），scale=2 约 3.26e-5（原 9.8e-5），2 核回退约 1.14e-4。偏置表本身
-  以 16 位 q 表示，S=64 时对 `K=2596` 可覆盖约 404 的原始 softmax 输入行 max；
-  yolo attention 的 CPU 实测缩放后行 max 约 11~19，且 q_scaled 路径还再缩小
-  2 倍，余量充足。独立 3 核 softmax 配对测量约快 1.15~1.18×；6 轮进程隔离
-  7 模型配对测量中 attention 模型约快 1.00~1.04×（yolo11n 约 1.6% 中位/
-  4.1% 平均，yolo26n 1.2%/2.3%，yolo11s 0.1%/2.1%，yolo26s 1.3%/2.2%）。
-  30 张真实图像检测类别和数量与此前 RKNPU 基线全部一致，最大置信度差约
-  0.0025。
+  面向 attention 的融合路径，把行 max 平移融合进 Exp2 LUT 的 BN 阶段。PPU 行
+  max（≥0）先由现有 EW Sub 取负得到紧凑 `-max`；偏置生成任务只用 DPU BN
+  级，计算 `-max * K - 128` 并以紧凑 FP32 `[C]` 输出（FP32 输出格式、
+  C2=4、size_e=1、`SURFACE_ADD=2×plane`，无 LUT 表加载）。`K` 是 Exp2 的
+  BN 索引乘数；BN 乘法在 FP32 中完成，不依赖线性表范围；`-128` 是索引域
+  安全裕量。该偏置经 BN 的 NRDMA 逐通道 FP32 操作数（`BN_CFG=0x20140`、
+  `NRDMA_DATA_USE=1`）加到 Exp2 索引域，Exp2 LUT 直接算
+  `exp(scale*(x-max))`，删除原先的 shift Add 全张量 pass；Exp2 表加载内联
+  到 Exp2 激活任务，避免额外 loader 任务。negmax 的 EW Sub 任务需要保留：
+  它既是偏置输入，也让 sum 计划评估前的最后一个任务是 DPU，从而把整个 head
+  保持在同一个 3 核并行分组；删掉它会退化为串行并落入非融合求和路径（C=400
+  时会可见地降低精度）。仅当 3 核融合、`C>=96`、`H>=16`、max 计划带
+  padding（保证 max≥0）、Exp2 BN 乘数可用且调用方显式传入
+  `fuse_exp_shift=true` 时启用；通用 `Program::softmax` 默认 false，仍走
+  原路径。`C=400,H=400` 三核实测最大误差：scale=0.176777 约 3.86e-6（原
+  1.43e-5），scale=2 约 2.25e-5（原 9.83e-5），2 核/非融合回退约 1.14e-4。
+  独立 3 核 softmax（K=8 批提交）最小提交时延约从 1.22 ms 降到 1.03 ms
+  （约 1.19×）；端到端受 NPU 时钟/温度影响，当前 BN-only 版本与上一版线性
+  表偏置直接 A/B 的中位/平均加速比多在 0.99~1.01×；对 round77 RKNPU 基线
+  的 10 轮配对中 attention 模型为 yolo11n 0.981/0.992×、yolo11s 1.006/
+  1.012×、yolo26n 0.996/0.996×、yolo26s 0.999/1.004×。即 operator 级
+  softmax 有稳定约 19% 加速，但 attention 在端到端中的占比使模型级收益
+  落在测量噪声范围内。30 张真实图像检测类别和数量与 round77 基线全部一致，
+  最大置信度差约 0.0025。三核通道分带还会避开 `ct % 32 == 24` 的深度
+  卷积分块：现有 RK3588 depthwise conv 在该余数下会读错权重（C=24/56/88/
+  120 可复现），softmax 侧改用尽量均衡但不落入该余数的分带（C=256 取
+  96/80/80，C=368 取 128/128/112；C=400 的 136/136/128 不变），并新增
+  C=256/368 的回归测试。该 depthwise 限制本身仍存在于其他直接调用中。
 - RK3588 Feature↔normal / transpose / MatMul B 打包（实机验证）：
   feature_to_normal 和 normal_to_feature 在硬件转置任务可用时使用
   DPU-only task（perm `[0,1,3,2]`：Feature `[C][T]` 视为 C=8、H=C/8、W=T，

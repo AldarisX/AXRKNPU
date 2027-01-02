@@ -250,10 +250,9 @@ struct SoftmaxJob {
     // Positive input scale folded into the Exp stage: computes
     // softmax(scale * input) along H without materialising a scaled tensor.
     float scale = 1.0f;
-    // Optional bounded-range fast path: fuse the row-max shift into the Exp
-    // LUT's BN stage via a device-generated FP32 per-channel bias. Requires
-    // the caller to guarantee the row maxima fit the linear LUT range; the
-    // generic softmax leaves this false.
+    // Optional fast path: fuse the row-max shift into the Exp LUT's BN stage
+    // via a device-generated FP32 per-channel bias. The generic softmax
+    // leaves this false and uses the separate shift pass.
     bool fuse_exp_shift = false;
 };
 
