@@ -27,6 +27,8 @@ void encode_softmax(Program& program, const SoftmaxJob& job);
 void encode_matmul_b_pack(Program& program, const MatMulBPackJob& job);
 void encode_layout_transform(Program& program, const LayoutTransformJob& job);
 void encode_feature_transpose(Program& program, const FeatureTransposeJob& job);
+bool try_encode_feature_transpose_concat(Program& program,
+                                         const FeatureTransposeConcatJob& job);
 Conv2dChannelPlan conv2d_channel_plan(const Conv2dJob& job);
 
 // Shared DPU helpers.

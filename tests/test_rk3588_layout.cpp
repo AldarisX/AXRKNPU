@@ -217,6 +217,62 @@ bool run_transpose(Device& device, const char* name, unsigned c, unsigned t) {
     return mismatches == 0;
 }
 
+bool run_transpose_concat(Device& device, const char* name, unsigned c,
+                          unsigned t, unsigned count, unsigned stride) {
+    std::vector<std::vector<float>> inputs(count);
+    std::vector<Tensor> input_tensors;
+    input_tensors.reserve(count);
+    for (unsigned h = 0; h < count; ++h) {
+        std::vector<float> a(static_cast<std::size_t>(c) * t);
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            a[i] = q(static_cast<float>((i * 37u + 11u + h * 17u) % 101u) /
+                     16.0f - 3.0f);
+        }
+        inputs[h] = a;
+        Tensor input = device.create_feature_tensor(
+            Shape({static_cast<int>(c), static_cast<int>(t), 1}));
+        device.write_feature(input, a);
+        input_tensors.push_back(input);
+    }
+    Tensor output = device.create_feature_tensor(
+        Shape({static_cast<int>(count * stride), static_cast<int>(c), 1}));
+    Program p(device);
+    p.transpose_feature_concat(input_tensors, output);
+    p.submit();
+    const std::vector<float> got = device.read_feature(output);
+    int mismatches = 0;
+    int pad_mismatches = 0;
+    for (unsigned h = 0; h < count; ++h) {
+        for (unsigned tt = 0; tt < t; ++tt) {
+            for (unsigned cc = 0; cc < c; ++cc) {
+                const float expected =
+                    inputs[h][static_cast<std::size_t>(cc) * t + tt];
+                const float g = got[
+                    static_cast<std::size_t>(h * stride + tt) * c + cc];
+                if (std::fabs(g - expected) > 1e-6f) {
+                    if (mismatches < 4) {
+                        std::printf(
+                            "%s concat mismatch head %u [%u,%u]: got %g expected %g\n",
+                            name, h, tt, cc, g, expected);
+                    }
+                    ++mismatches;
+                }
+            }
+            for (unsigned kk = t; kk < stride; ++kk) {
+                for (unsigned cc = 0; cc < c; ++cc) {
+                    const float g = got[
+                        static_cast<std::size_t>(h * stride + kk) * c + cc];
+                    if (g != 0.0f) ++pad_mismatches;
+                }
+            }
+        }
+    }
+    std::printf(
+        "RK3588 transpose concat %s (C=%u T=%u heads=%u stride=%u): %d mismatches, %d pad\n",
+        name, c, t, count, stride, mismatches, pad_mismatches);
+    return mismatches == 0 && pad_mismatches == 0;
+}
+
 }  // namespace
 
 int main() {
@@ -258,6 +314,16 @@ int main() {
         ok = run_transpose(device, "c16t64", 16, 64) && ok;
         ok = run_transpose(device, "c64t400", 64, 400) && ok;
         ok = run_transpose(device, "c400t400", 400, 400) && ok;
+        ok = run_transpose_concat(device, "c400t400h4pad", 400, 400, 4,
+                                  416) && ok;
+        ok = run_transpose_concat(device, "c400t400h4", 400, 400, 4,
+                                  400) && ok;
+        ok = run_transpose_concat(device, "c400t400h2pad", 400, 400, 2,
+                                  416) && ok;
+        ok = run_transpose_concat(device, "c64t64h2", 64, 64, 2, 64) && ok;
+        ok = run_transpose_concat(device, "c400t400h1", 400, 400, 1, 400) && ok;
+        ok = run_transpose_concat(device, "c400t400h1pad", 400, 400, 1,
+                                  416) && ok;
         if (!ok) return 1;
         std::printf("RK3588 layout tests: ok\n");
         return 0;

@@ -160,6 +160,19 @@ struct FeatureTransposeJob {
     uint32_t t = 0;
 };
 
+// Transpose several Feature [C][T] tensors and place the results in
+// consecutive blocks of one Feature [count*stride][C][1].  Input h occupies
+// output channels [h*stride, h*stride+T); channels T..stride-1 of each block
+// are padding.  stride defaults to T (no padding).
+struct FeatureTransposeConcatJob {
+    const Buffer* const* inputs = nullptr;
+    uint32_t count = 0;
+    const Buffer* output = nullptr;
+    uint32_t c = 0;
+    uint32_t t = 0;
+    uint32_t stride = 0;
+};
+
 enum class PoolMode {
     Max,
 };
@@ -339,6 +352,15 @@ public:
                                          const LayoutTransformJob& job) = 0;
     virtual void encode_feature_transpose(Program& program,
                                           const FeatureTransposeJob& job) = 0;
+    // Optional optimized concatenated transpose.  Returns false when the
+    // backend has no optimized path; the public API then falls back to one
+    // encode_feature_transpose per input into output channel slices.
+    virtual bool try_encode_feature_transpose_concat(
+        Program& program, const FeatureTransposeConcatJob& job) {
+        (void)program;
+        (void)job;
+        return false;
+    }
     // Raw INT8 convolution primitive. Optional: implementations that do not
     // support native int8 reject it instead of emulating it.
     virtual void encode_conv2d_int8(Program& program,
@@ -389,6 +411,10 @@ public:
         return false;
     }
     virtual std::uint32_t feature_channel_atom() const { return 0; }
+    // True when encode_feature_transpose_concat has an optimized combined
+    // path for at least some shapes.  Callers use this to choose between a
+    // concatenated transpose and per-input transposes into channel views.
+    virtual bool supports_feature_transpose_concat() const { return false; }
 
     // Host-side layout codecs. The public Device helpers dispatch here so
     // SoC-specific plane atoms and weight permutations stay in the backend.

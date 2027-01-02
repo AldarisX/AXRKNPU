@@ -618,6 +618,10 @@ bool Device::matmul_b_as_conv_weight_supported(uint32_t k, uint32_t n) const {
     return architecture_of_device(state_).matmul_b_as_conv_weight_supported(k, n);
 }
 
+bool Device::supports_feature_transpose_concat() const {
+    return architecture_of_device(state_).supports_feature_transpose_concat();
+}
+
 bool Device::supports_int8_conv2d() const {
     return architecture_of_device(state_).supports_int8_conv2d();
 }

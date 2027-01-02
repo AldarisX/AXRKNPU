@@ -87,6 +87,10 @@ public:
                                   const FeatureTransposeJob& job) override {
         rk3588::encode_feature_transpose(program, job);
     }
+    bool try_encode_feature_transpose_concat(
+        Program& program, const FeatureTransposeConcatJob& job) override {
+        return rk3588::try_encode_feature_transpose_concat(program, job);
+    }
 
     bool supports_scaled_silu() const override { return false; }
     bool supports_silu_direct_offset() const override { return true; }
@@ -104,6 +108,7 @@ public:
         return k != 0 && n != 0 && k % 32u == 0 && n % 16u == 0;
     }
     std::uint32_t feature_channel_atom() const override { return 8u; }
+    bool supports_feature_transpose_concat() const override { return true; }
 
     Conv2dChannelPlan conv2d_channel_plan(
         const Conv2dJob& job) const override {

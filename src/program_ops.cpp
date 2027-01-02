@@ -630,6 +630,94 @@ void Program::transpose_feature(const Tensor& input, const Tensor& output) {
     architecture_of(*this).encode_feature_transpose(*this, job);
 }
 
+void Program::transpose_feature_concat(const std::vector<Tensor>& inputs,
+                                       const Tensor& output) {
+    if (inputs.empty()) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "transpose_feature_concat requires at least one input");
+    }
+    if (ProgramAccess::batch_or_group_open(*this)) {
+        throw Error(ErrorCode::InvalidState,
+                    "transpose_feature_concat cannot run inside a parallel batch or group");
+    }
+    const FeatureDims out =
+        require_feature(output, "transpose feature concat output");
+    if (out.w != 1 || out.h == 0) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "transpose feature concat output must be [count*stride][C][1]");
+    }
+    const FeatureDims first =
+        require_feature(inputs[0], "transpose feature concat input");
+    const std::uint64_t t =
+        static_cast<std::uint64_t>(first.h) * first.w;
+    if (t == 0 || t > std::numeric_limits<std::uint32_t>::max()) {
+        throw Error(ErrorCode::Unsupported,
+                    "transpose feature concat token count is out of range");
+    }
+    for (std::size_t i = 1; i < inputs.size(); ++i) {
+        const FeatureDims f =
+            require_feature(inputs[i], "transpose feature concat input");
+        if (f.c != first.c || f.h != first.h || f.w != first.w) {
+            throw Error(ErrorCode::InvalidArgument,
+                        "transpose feature concat inputs must have identical shapes");
+        }
+    }
+    if (out.h != first.c) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "transpose feature concat output H must equal input C");
+    }
+    const std::uint64_t count = inputs.size();
+    if (count > std::numeric_limits<std::uint32_t>::max() ||
+        out.c % count != 0) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "transpose feature concat output C must be a multiple of the input count");
+    }
+    const std::uint64_t stride = out.c / count;
+    if (stride < t) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "transpose feature concat output C per input must cover T");
+    }
+    arch::Architecture& arch = architecture_of(*this);
+    const std::uint32_t atom = arch.feature_channel_atom();
+    if (atom == 0u || stride % atom != 0u) {
+        throw Error(ErrorCode::Unsupported,
+                    "transpose feature concat output stride is not channel-atom aligned");
+    }
+    std::vector<const Buffer*> buffers;
+    buffers.reserve(inputs.size());
+    for (const Tensor& input : inputs) {
+        buffers.push_back(&input.buffer());
+    }
+    arch::FeatureTransposeConcatJob job;
+    job.inputs = buffers.data();
+    job.count = static_cast<std::uint32_t>(count);
+    job.output = &output.buffer();
+    job.c = first.c;
+    job.t = static_cast<std::uint32_t>(t);
+    job.stride = static_cast<std::uint32_t>(stride);
+    if (arch.try_encode_feature_transpose_concat(*this, job)) return;
+
+    // Generic fallback: transpose each input directly into its channel slice
+    // of the output Feature.
+    const std::size_t head_bytes = arch.feature_storage_bytes(
+        static_cast<std::uint32_t>(t), first.c, 1, FeatureLayout::Aligned);
+    for (std::size_t h = 0; h < inputs.size(); ++h) {
+        const std::size_t offset = h == 0
+            ? 0
+            : arch.feature_storage_bytes(
+                  static_cast<std::uint32_t>(h * stride), first.c, 1,
+                  FeatureLayout::Aligned);
+        Buffer view = detail::DeviceAccess::view(
+            output.buffer(), offset, head_bytes);
+        arch::FeatureTransposeJob transpose;
+        transpose.input = &inputs[h].buffer();
+        transpose.output = &view;
+        transpose.c = first.c;
+        transpose.t = static_cast<std::uint32_t>(t);
+        arch.encode_feature_transpose(*this, transpose);
+    }
+}
+
 void Program::normal_to_feature(const Tensor& normal, const Tensor& feature) {
     if (!normal.valid()) {
         throw Error(ErrorCode::InvalidState, "layout normal tensor is not valid");

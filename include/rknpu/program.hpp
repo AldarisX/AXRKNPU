@@ -263,6 +263,21 @@ public:
     // RK356x requires C%4==0, T%4==0 and bounded block count
     // (C/4)*(T/4)<=16384; RK3588 requires C%16==0, T%8==0 and C<=1024.
     void transpose_feature(const Tensor& input, const Tensor& output);
+    // Concatenated form of transpose_feature for independent heads. Each
+    // input is a Feature [C][H][W] (T=H*W); the output is a Feature
+    // [count*stride][C][1] where stride = output.C/count >= T. Input h is
+    // transposed into output channels [h*stride, h*stride+T); the remaining
+    // T..stride-1 channels of each block are padding. With stride == T the
+    // output is the plain channel concatenation of all transposed inputs.
+    // Every input must have the same shape and count must be non-zero;
+    // stride must be aligned to the backend's feature channel atom. The
+    // call must be made outside an open parallel batch or group. When
+    // stride > T the padding channels are zero on the optimized RK3588 path
+    // but are left untouched by the per-input fallback, so pass a
+    // zero-initialized output. Backends without a combined path encode one
+    // transpose_feature per input into the corresponding channel slice.
+    void transpose_feature_concat(const std::vector<Tensor>& inputs,
+                                  const Tensor& output);
 
     // FP16 matrix products. B is the backend's native buffer from
     // pack_matmul_weight_fp16 / pack_matmul_b_transposed (RK356x:

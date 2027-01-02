@@ -629,6 +629,111 @@ void encode_feature_transpose(Program& program, const FeatureTransposeJob& job) 
     encode_matmul(program, mm);
 }
 
+bool try_encode_feature_transpose_concat(
+    Program& program, const FeatureTransposeConcatJob& job) {
+    if (job.inputs == nullptr || job.output == nullptr || job.count < 2u ||
+        job.c == 0 || job.t == 0) {
+        return false;
+    }
+    const std::uint32_t stride = job.stride == 0 ? job.t : job.stride;
+    // The combined path uses one native identity MatMul over all heads and
+    // keeps each head's T channels followed by (stride-T) zero channels for
+    // the PV 1x1 convolution's 32-aligned K.  Require shapes the F2N fast
+    // path and the MatMul/B pack support.
+    if (job.c % 16u != 0u || job.c > 1024u || job.t % 8u != 0u ||
+        job.t > 1024u || stride < job.t || stride % 8u != 0u) {
+        return false;
+    }
+    const std::uint64_t n64 =
+        static_cast<std::uint64_t>(job.count) * stride;
+    // The combined MatMul output uses N=count*stride channels and the native
+    // B layout is 32-channel padded; require N to be a full 32-channel atom
+    // so no channel tail is written past the output feature.
+    if (n64 == 0 || n64 > 8192u || n64 > 0xffffffffu || n64 % 32u != 0u)
+        return false;
+    const std::uint32_t n = static_cast<std::uint32_t>(n64);
+    const std::uint32_t cpad = align32(job.c);
+    if (cpad > 8192u) return false;
+
+    const std::uint64_t bytes =
+        static_cast<std::uint64_t>(job.c) * job.t * 2u;
+    require_at(*job.output, 0,
+               static_cast<std::uint64_t>(n) * job.c * 2u,
+               "feature transpose concat output");
+    for (std::uint32_t h = 0; h < job.count; ++h) {
+        if (job.inputs[h] == nullptr) {
+            throw Error(ErrorCode::InvalidArgument,
+                        "RK3588 feature transpose concat input is missing");
+        }
+        require_at(*job.inputs[h], 0, bytes,
+                   "feature transpose concat input");
+    }
+
+    auto state = ProgramAccess::shared_state(program);
+    if (!state || !state->device) {
+        throw Error(ErrorCode::InvalidState,
+                    "RK3588 feature transpose concat has no device context");
+    }
+    // Combined normal rows are grouped by head with `stride` rows per head;
+    // only the first T rows of each block are written by F2N, so the padding
+    // rows stay zero.  The native B and identity A buffers are sized for one
+    // MatMul over all head columns.
+    const std::uint64_t normal_bytes =
+        static_cast<std::uint64_t>(n) * cpad * 2u;
+    Buffer normal = DeviceAccess::allocate(state->device, normal_bytes, 0);
+    Buffer native_b = DeviceAccess::allocate(state->device, normal_bytes, 0);
+    const std::uint64_t identity_bytes =
+        static_cast<std::uint64_t>(cpad) * job.c * 2u;
+    Buffer identity =
+        DeviceAccess::allocate(state->device, identity_bytes, 0);
+    ProgramAccess::retain(program, normal);
+    ProgramAccess::retain(program, native_b);
+    ProgramAccess::retain(program, identity);
+    {
+        const std::vector<std::uint16_t> diag = diagonal_feature(job.c);
+        identity.write(diag.data(), diag.size() * sizeof(std::uint16_t));
+    }
+
+    // Merge the per-head F2N conversions into one parallel batch slice.
+    program.begin_parallel_batch();
+    for (std::uint32_t h = 0; h < job.count; ++h) {
+        program.begin_batch_lane();
+        Buffer view = DeviceAccess::view(
+            normal, static_cast<std::uint64_t>(h) * stride * cpad * 2u,
+            static_cast<std::uint64_t>(job.t) * cpad * 2u);
+        LayoutTransformJob f2n;
+        f2n.feature = job.inputs[h];
+        f2n.normal = &view;
+        f2n.c = job.c;
+        f2n.t = job.t;
+        f2n.normal_row_stride = cpad;
+        f2n.direction = LayoutTransformDirection::FeatureToNormal;
+        encode_layout_transform(program, f2n);
+        program.end_batch_lane();
+    }
+    program.end_parallel_batch();
+
+    MatMulBPackJob pack;
+    pack.transposed = &normal;
+    pack.native_b = &native_b;
+    pack.n = n;
+    pack.k = cpad;
+    pack.destination_zero_filled = true;
+    encode_matmul_b_pack(program, pack);
+
+    MatMulJob mm;
+    mm.input = &identity;
+    mm.weight = &native_b;
+    mm.output = job.output;
+    mm.m = job.c;
+    mm.k = job.c;
+    mm.n = n;
+    mm.a_native = true;
+    mm.a_storage_stride = job.c;
+    encode_matmul(program, mm);
+    return true;
+}
+
 void encode_matmul_b_pack(Program& program, const MatMulBPackJob& job) {
     if (job.transposed == nullptr || job.native_b == nullptr) {
         throw Error(ErrorCode::InvalidArgument,

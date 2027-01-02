@@ -442,6 +442,25 @@
     相比，实测 C=800 两 head 慢约 3.3%（1.132→1.170 ms），C=1600 四 head
     慢约 2.7%（1.973→2.025 ms），因此不采用。C>1024 的临时放宽已回退，
     仓库保持 C<=1024 的 transpose 限制。
+  - 跨 head 合并 identity MatMul 转置（已实现）：新增
+    `Program::transpose_feature_concat(inputs, output)`，把多个独立
+    `[C][H][W]` Feature（T=H*W）的转置放进同一个
+    `[count*stride][C][1]` Feature，每个 head 占 `stride>=T` 个通道；
+    attention 取 `stride=align32(T)` 以保留 PV 1x1 conv 所需的 32 对齐 K
+    零填充。RK3588 路径对每个 head 做 F2N（normal 按 head 分块，每块
+    `stride` 行，尾部 padding 行保持零），合并后只做一次 B 打包和一次
+    native-A identity MatMul（identity A 只读一次）；其他架构或形状
+    不满足时回退为逐 head `transpose_feature` 写入输出通道切片。
+    `Device::supports_feature_transpose_concat()` 暴露能力查询，yolo.cpp
+    attention 仅在支持且 `T<=1024`、`T%16==0`、`nh*stride<=8192` 时使用，
+    否则保留原来的 q lane 逐 head 转置。交替 A/B 实测（C=T=400，
+    stride=416，3 核）：4 head 时逐 head fast 中位约 1.01–1.04 ms，合并
+    路径约 0.95–0.97 ms，配对中位约快 4–6%；2 head 同样约快 4–6%。
+    30 张图端到端配对基准（旧/新 yolo 链接同一 AXRKNPU）差异在 ±1% 噪声内，
+    检测类别与数量不变。与改动前基线相比框坐标逐位相同、匹配 IoU 为 1；
+    与更早 round77 基线相比最大框坐标偏差约 0.97 px（归一化约 0.11%），
+    最小匹配 IoU 0.981、平均 ≥0.999，置信度最大差约 0.0021。新增 RK3588
+    回归用例覆盖 4/2/1 head、padding/non-padding 以及 C=T=64/400 形状。
 - RK3588 Feature↔normal / transpose / MatMul B 打包（实机验证）：
   feature_to_normal 和 normal_to_feature 在硬件转置任务可用时使用
   DPU-only task（perm `[0,1,3,2]`：Feature `[C][T]` 视为 C=8、H=C/8、W=T，
@@ -758,12 +777,12 @@ ctest --test-dir build --output-on-failure
    同步屏障；MatMul M tile 为第一个并行组，1/2/3 核实机通过）。
 3. 继续优化 RK3588 attention：当前 yolo.cpp 的 C2PSA attention 已在 NPU
    上完成（QK^T、Softmax、PV、layout、B 打包），qB 打包与 v 的 K 尾拷贝已
-   消除。实测 yolo26s 每个 attention 块中 probs 转置（F2N + 每 head 50 条
-   DPU 转置任务）约 0.9 ms，是最大单项；softmax 融合组约 0.5 ms，PV 1×1
-   conv 约 0.16 ms。下一步优先研究减少 HCT/F2N 转置数据搬运的其他途径（例如
-   单次 feature→feature 转置或优化 HCT 的访问模式），或把除延迟到 PV 输出
-   之后；HCT 内启用 EW 缩放、跨 head 列拼接转置和 head 合并均已实测不可行
-   或不占优。
+   消除。实测 yolo26s 每个 attention 块中 probs 转置约 0.9 ms（已由跨 head
+   合并 identity MatMul 降低 4–6%），softmax 融合组约 0.5 ms，PV 1×1
+   conv 约 0.16 ms；端到端收益仍在噪声中。HCT 内启用 EW 缩放、跨 head 列
+   拼接转置和 head 合并均已实测不可行或不占优；后续候选包括把 softmax 除法
+   融合进 B 打包/转置（需新的 EW 兼容性验证）、减少 HCT 任务数，或继续优化
+   PV 输入与 V 的打包路径。
    仍可补齐广播 Sub、normal-A 非 32 倍数 K、Softmax 非 4 倍数 H。通道分块、
    权重打包和尺寸查询已经收进库的 host-weight `Program::conv2d` 与 `Device`
    接口，yolo.cpp 中不再保留 SoC 分支。

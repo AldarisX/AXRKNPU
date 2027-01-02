@@ -142,6 +142,9 @@ public:
                                         uint32_t pad_left,
                                         bool depthwise) const;
     bool matmul_b_as_conv_weight_supported(uint32_t k, uint32_t n) const;
+    // True when Program::transpose_feature_concat has an optimized combined
+    // path (not merely the per-input fallback).
+    bool supports_feature_transpose_concat() const;
 
     // Allocate host-visible, non-cacheable device memory. The driver rounds
     // the size up to a page; size_bytes() reports the actual allocation.
