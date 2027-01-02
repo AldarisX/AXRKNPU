@@ -419,9 +419,17 @@
     合计约 0.9 ms；PV 1×1 conv 约 0.16 ms。probs 转置是最大单项。对比旧的
     F2N+B 打包+identity MatMul 转置路径：yolo11n 现有 fast path 配对中位约快
     1.5%，yolo26s 基本持平（0.998×中位/1.007×平均），因此保留现有 fast path。
-  - 后续可研究把 softmax 末尾 Div 融合进 F2N 转置（需要 DPU BN/EW 在转置
-    读取下按原 query 通道缩放），或把除延迟到 PV 输出之后（需要按 H 广播或
-    构造除数张量）；当前均未实现。
+  - 本轮进一步评估了把 softmax 末尾 Div 融合进 HCT 转置的缩放：在
+    `[0,2,3,1]`/`TP_ORG_EN` 转置任务中启用 DPU EW 乘法，并用 ERDMA 广播逐
+    query 缩放向量。实测该转置写回器与 EW 的 FP32 处理不兼容：
+    `DATA_FORMAT=0x24000001`（16-bit lane）时非零 normal 输出 NaN（零仍为 0）；
+    `DATA_FORMAT=0x48000002` 加 `OUT_CVT_SCALE=0x10001` 等组合只能得到错误的
+    FP16 输出或 inf，未找到可用的寄存器组合，因此该融合未采用。F2N 的 normal
+    写回器虽与 EW 兼容，但其 DPU 通道轴是 key×C2、query 组在 H 维，无法在不
+    按组复制放大向量的情况下按 query 缩放。另一思路是把除延迟到 PV 输出之后
+    （需要按 H 广播或构造除数张量），当前未实现。调试提示：用
+    `err > maxerr` 比较会漏掉 NaN（NaN 比较为 false），验证时必须显式
+    `std::isnan` 检查；此前的自定义 HCT 探针因此一度误报为通过。
 - RK3588 Feature↔normal / transpose / MatMul B 打包（实机验证）：
   feature_to_normal 和 normal_to_feature 在硬件转置任务可用时使用
   DPU-only task（perm `[0,1,3,2]`：Feature `[C][T]` 视为 C=8、H=C/8、W=T，
@@ -739,10 +747,10 @@ ctest --test-dir build --output-on-failure
    上完成（QK^T、Softmax、PV、layout、B 打包），qB 打包与 v 的 K 尾拷贝已
    消除。实测 yolo26s 每个 attention 块中 probs 转置（F2N + 每 head 50 条
    DPU 转置任务）约 0.9 ms，是最大单项；softmax 融合组约 0.5 ms，PV 1×1
-   conv 约 0.16 ms。下一步优先研究把 softmax 末尾 Div 融合进 F2N 转置（需要
-   DPU BN/EW 在转置读取下按原 query 通道缩放），或把除延迟到 PV 输出之后
-   （需要按 H 广播或构造除数张量），或减少 HCT 转置的数据搬运；head 合并
-   已评估，收益不足以支撑重构。
+   conv 约 0.16 ms。下一步优先研究减少 HCT/F2N 转置数据搬运的其他途径（例如单次
+   feature→feature 转置、跨 head 拼接后减少任务或提高带宽），或把除延迟到
+   PV 输出之后；HCT 内启用 EW 缩放的融合已实测不可行，head 合并也已评估且
+   收益不足以支撑重构。
    仍可补齐广播 Sub、normal-A 非 32 倍数 K、Softmax 非 4 倍数 H。通道分块、
    权重打包和尺寸查询已经收进库的 host-weight `Program::conv2d` 与 `Device`
    接口，yolo.cpp 中不再保留 SoC 分支。
