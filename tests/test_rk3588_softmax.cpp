@@ -101,6 +101,9 @@ int main() {
         ok = run_case(device, "attn_c256h400_fused", 256, 400, 0.176777f, 0, true) && ok;
         ok = run_case(device, "attn_c368h400", 368, 400, 0.176777f) && ok;
         ok = run_case(device, "attn_c368h400_fused", 368, 400, 0.176777f, 0, true) && ok;
+        // Fused plans whose max/sum stage count differs from H=400.
+        ok = run_case(device, "attn_c96h16_fused", 96, 16, 0.176777f, 0, true) && ok;
+        ok = run_case(device, "attn_c96h20_fused", 96, 20, 0.176777f, 0, true) && ok;
         if (!ok) return 1;
         std::printf("RK3588 Softmax tests: ok\n");
         return 0;

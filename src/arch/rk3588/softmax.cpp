@@ -481,15 +481,18 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
     const bool use_lut_bn = exp_bn_exp != 0u && exp_bn_exp != 0x7c00u;
     const bool scale_half = !use_lut_bn && half != 0x3c00u;
     // Fuse the row-max shift into the Exp2 LUT's BN stage. The PPU row max
-    // is FP16; the EW Sub produces -max, and the bias task multiplies it by
-    // the Exp2 index scale K in FP32 and adds a small negative margin. The
-    // resulting FP32 per-channel vector feeds the Exp LUT's BN NRDMA operand,
-    // so the LUT sees exp(scale*(x - max)) without a full shift pass.
+    // is FP16; the bias task multiplies it by -K in FP32 and adds a small
+    // negative margin. The resulting FP32 per-channel vector feeds the Exp
+    // LUT's BN NRDMA operand, so the LUT sees exp(scale*(x - max)) without a
+    // full shift pass. Reading the max feature directly avoids a separate
+    // negmax EW task; the still-open fused max group carries the bias, Exp,
+    // sum and Div tasks without a group barrier.
     const bool fuse_exp_shift = job.fuse_exp_shift && use_lut_bn && fused_max &&
         channel_bands.size() == 3u && max_plan_has_padding(max_plan);
-    const std::uint16_t bias_mul_bits = exp_bn_bits;
+    const std::uint16_t bias_mul_bits =
+        static_cast<std::uint16_t>(exp_bn_bits | 0x8000u);
     constexpr float kBiasMargin = -128.0f;
-    std::vector<Buffer> fused_neg_max_views;
+    std::vector<Buffer> fused_max_views;
     std::vector<Buffer> fused_bias;
     std::unique_ptr<ParallelScope> shared_scope;
     if (fused_max) {
@@ -522,35 +525,35 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
             }
             max_current = next;
         }
-        Buffer zero_vec = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
-        {
-            std::vector<std::uint16_t> zeros(c, 0u);
-            zero_vec.write(zeros.data(), zeros.size() * 2u);
-        }
-        neg_max = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
-        for (const ChannelBand& band : channel_bands) {
-            Buffer zero = vector_view(zero_vec, band.c0, band.ct);
-            Buffer max = vector_view(max_current, band.c0, band.ct);
-            Buffer neg = vector_view(neg_max, band.c0, band.ct);
-            ElementwiseJob sub;
-            sub.input_a = &zero;
-            sub.input_b = &max;
-            sub.output = &neg;
-            sub.h = 1;
-            sub.w = 1;
-            sub.c = band.ct;
-            sub.op = ElementwiseOp::Sub;
-            encode_elementwise(program, sub);
-        }
         if (fuse_exp_shift) {
             for (const ChannelBand& band : channel_bands) {
-                fused_neg_max_views.push_back(
-                    feature_view(neg_max, band.c0, band.ct, 1u));
+                fused_max_views.push_back(
+                    feature_view(max_current, band.c0, band.ct, 1u));
                 fused_bias.push_back(alloc_raw(std::max<std::uint64_t>(
                     static_cast<std::uint64_t>(band.ct) * 4u, 4096u)));
             }
             shifted = *job.input;
         } else {
+            Buffer zero_vec = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
+            {
+                std::vector<std::uint16_t> zeros(c, 0u);
+                zero_vec.write(zeros.data(), zeros.size() * 2u);
+            }
+            neg_max = alloc_raw(static_cast<std::uint64_t>(c) * 2u);
+            for (const ChannelBand& band : channel_bands) {
+                Buffer zero = vector_view(zero_vec, band.c0, band.ct);
+                Buffer max = vector_view(max_current, band.c0, band.ct);
+                Buffer neg = vector_view(neg_max, band.c0, band.ct);
+                ElementwiseJob sub;
+                sub.input_a = &zero;
+                sub.input_b = &max;
+                sub.output = &neg;
+                sub.h = 1;
+                sub.w = 1;
+                sub.c = band.ct;
+                sub.op = ElementwiseOp::Sub;
+                encode_elementwise(program, sub);
+            }
             shifted = alloc_raw(feature_bytes);
             for (const ChannelBand& band : channel_bands) {
                 Buffer input =
@@ -763,8 +766,14 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
             }
         }
     }
-    const bool fused_sum =
-        fused_plan_available && ProgramAccess::can_begin_parallel(program);
+    // With the negmax task removed, the PPU max tasks are still the last
+    // tasks before this point. The fused max scope is already open, so its
+    // reset-flagged PPU tasks are followed by the bias/Exp/sum/Div tasks in
+    // the same group and never become the slice tail; keeping that scope open
+    // is safe and avoids a group barrier.
+    const bool fused_sum = fused_plan_available &&
+        (shared_scope != nullptr ||
+         ProgramAccess::can_begin_parallel(program));
     const bool two_d_sum = fused_sum && fused_plan_two_d;
     if (shared_scope && !fused_sum) {
         shared_scope.reset();
@@ -816,7 +825,7 @@ void encode_softmax(Program& program, const SoftmaxJob& job) {
         }
         if (fuse_exp_shift) {
             for (std::size_t i = 0; i < channel_bands.size(); ++i) {
-                append_bn_bias_task(program, fused_neg_max_views[i], fused_bias[i],
+                append_bn_bias_task(program, fused_max_views[i], fused_bias[i],
                                     channel_bands[i].ct, bias_mul_bits,
                                     kBiasMargin);
             }

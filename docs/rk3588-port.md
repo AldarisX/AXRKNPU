@@ -375,33 +375,53 @@
   按同一并行组执行。
 - RK3588 高性能 Softmax 快速路径（`Program::softmax(..., fuse_exp_shift=true)`，实机验证）：
   面向 attention 的融合路径，把行 max 平移融合进 Exp2 LUT 的 BN 阶段。PPU 行
-  max（≥0）先由现有 EW Sub 取负得到紧凑 `-max`；偏置生成任务只用 DPU BN
-  级，计算 `-max * K - 128` 并以紧凑 FP32 `[C]` 输出（FP32 输出格式、
-  C2=4、size_e=1、`SURFACE_ADD=2×plane`，无 LUT 表加载）。`K` 是 Exp2 的
-  BN 索引乘数；BN 乘法在 FP32 中完成，不依赖线性表范围；`-128` 是索引域
-  安全裕量。该偏置经 BN 的 NRDMA 逐通道 FP32 操作数（`BN_CFG=0x20140`、
-  `NRDMA_DATA_USE=1`）加到 Exp2 索引域，Exp2 LUT 直接算
-  `exp(scale*(x-max))`，删除原先的 shift Add 全张量 pass；Exp2 表加载内联
-  到 Exp2 激活任务，避免额外 loader 任务。negmax 的 EW Sub 任务需要保留：
-  它既是偏置输入，也让 sum 计划评估前的最后一个任务是 DPU，从而把整个 head
-  保持在同一个 3 核并行分组；删掉它会退化为串行并落入非融合求和路径（C=400
-  时会可见地降低精度）。仅当 3 核融合、`C>=96`、`H>=16`、max 计划带
-  padding（保证 max≥0）、Exp2 BN 乘数可用且调用方显式传入
-  `fuse_exp_shift=true` 时启用；通用 `Program::softmax` 默认 false，仍走
+  max 以 FP16 特征直接送入偏置生成任务；该任务只用 DPU BN 级，把 max 乘以
+  `-K` 并加 `-128`，以紧凑 FP32 `[C]` 输出（FP32 输出格式、C2=4、size_e=1、
+  `SURFACE_ADD=2×plane`，无 LUT 表加载）。`K` 是 Exp2 的 BN 索引乘数；BN
+  乘法在 FP32 中完成，不依赖线性表范围；`-128` 是索引域安全裕量。该偏置经
+  BN 的 NRDMA 逐通道 FP32 操作数（`BN_CFG=0x20140`、`NRDMA_DATA_USE=1`）
+  加到 Exp2 索引域，Exp2 LUT 直接算 `exp(scale*(x-max))`，删除原先的 shift
+  Add 全张量 pass；Exp2 表加载内联到 Exp2 激活任务，避免额外 loader 任务。
+  偏置直接读 PPU max，不再需要额外的 negmax EW Sub：原来的 max→negmax→bias
+  链缩为 max→bias，整个 head 的融合组任务数由 27 降到 24，两个 `[C]` 向量
+  缓冲也减为一个。max 组的 PPU task 带 driver reset 标志，但它们后面还有
+  bias/Exp/sum/Div，组切片的末尾是 Div 而不是 PPU，所以融合组可以保持打开
+  直到 fused sum，无需中间屏障；仅当 3 核融合、`C>=96`、`H>=16`、三个
+  channel band、max 计划带 padding、Exp2 BN 乘数可用且调用方显式传入
+  `fuse_exp_shift=true` 时启用。通用 `Program::softmax` 默认 false，仍走
   原路径。`C=400,H=400` 三核实测最大误差：scale=0.176777 约 3.86e-6（原
-  1.43e-5），scale=2 约 2.25e-5（原 9.83e-5），2 核/非融合回退约 1.14e-4。
-  独立 3 核 softmax（K=8 批提交）最小提交时延约从 1.22 ms 降到 1.03 ms
-  （约 1.19×）；端到端受 NPU 时钟/温度影响，当前 BN-only 版本与上一版线性
-  表偏置直接 A/B 的中位/平均加速比多在 0.99~1.01×；对 round77 RKNPU 基线
-  的 10 轮配对中 attention 模型为 yolo11n 0.981/0.992×、yolo11s 1.006/
-  1.012×、yolo26n 0.996/0.996×、yolo26s 0.999/1.004×。即 operator 级
-  softmax 有稳定约 19% 加速，但 attention 在端到端中的占比使模型级收益
-  落在测量噪声范围内。30 张真实图像检测类别和数量与 round77 基线全部一致，
-  最大置信度差约 0.0025。三核通道分带还会避开 `ct % 32 == 24` 的深度
-  卷积分块：现有 RK3588 depthwise conv 在该余数下会读错权重（C=24/56/88/
-  120 可复现），softmax 侧改用尽量均衡但不落入该余数的分带（C=256 取
-  96/80/80，C=368 取 128/128/112；C=400 的 136/136/128 不变），并新增
-  C=256/368 的回归测试。该 depthwise 限制本身仍存在于其他直接调用中。
+  1.43e-5），scale=2 约 2.25e-5（原 9.83e-5），2 核/非融合回退约 1.14e-4；
+  C=96/256/368/400/416/800/1600 与 H=16/20/64/400 均为 0 mismatch。独立
+  3 核 softmax（K=8 批提交）最小提交时延约从 1.22 ms 降到 1.03 ms（约
+  1.19×）；端到端受 NPU 时钟/温度影响，当前 BN-only 版本与上一版线性表
+  偏置直接 A/B 的中位/平均加速比多在 0.99~1.01×；对 round77 RKNPU 基线的
+  10 轮配对中 attention 模型为 yolo11n 0.981/0.992×、yolo11s 1.006/1.012×、
+  yolo26n 0.996/0.996×、yolo26s 0.999/1.004×。即 operator 级 softmax 有
+  稳定约 19% 加速，但 attention 在端到端中的占比使模型级收益落在测量噪声
+  范围内。去掉 negmax EW 任务后与提交 303bf5f 做了 8 轮配对（A=旧/B=新，
+  中位/平均）：yolo11n 1.007/1.034×、yolo11s 1.007/1.017×、yolo26n
+  1.001/0.999×、yolo26s 0.995/1.007×，端到端没有退化且部分模型略快。
+  30 张真实图像检测类别和数量与 round77 基线全部一致，最大置信度差约 0.0025。
+  三核通道分带还会避开 `ct % 32 == 24` 的深度卷积分块：现有
+  RK3588 depthwise conv 在该余数下会读错权重（C=24/56/88/120 可复现），
+  softmax 侧改用尽量均衡但不落入该余数的分带（C=256 取 96/80/80，C=368 取
+  128/128/112；C=400 的 136/136/128 不变），并新增 C=256/368 的回归测试。
+  该 depthwise 限制本身仍存在于其他直接调用中。
+- RK3588 attention head 合并与数据搬运评估（本轮实机，未改 yolo.cpp）：
+  - head 合并：用独立探针对比每个 head 各调一次 softmax（3 核批提交）与合并
+    为一次 `C=nh*T` softmax。`nh=2`（`C=800`）只快约 1.5%；`nh=4`
+    （`C=1600`）时每 band 通道数约 528，超过 `sum_plan_feasible` 的行数上限，
+    `fused_sum` 失效并落入非融合求和路径，反而约为 0.57×。因此没有把 yolo
+    attention 重构为 head 合并。
+  - 用临时 slice 计时（`AXR_SLICE_TRACE`，已移除）分析 yolo26s 每个 attention
+    块（4 head）：softmax 融合组约 0.50 ms；probs 转置由 F2N（约 0.35 ms，
+    与 V 的 B 打包合并）和每 head 50 条 DPU 转置任务（约 0.56 ms）组成，
+    合计约 0.9 ms；PV 1×1 conv 约 0.16 ms。probs 转置是最大单项。对比旧的
+    F2N+B 打包+identity MatMul 转置路径：yolo11n 现有 fast path 配对中位约快
+    1.5%，yolo26s 基本持平（0.998×中位/1.007×平均），因此保留现有 fast path。
+  - 后续可研究把 softmax 末尾 Div 融合进 F2N 转置（需要 DPU BN/EW 在转置
+    读取下按原 query 通道缩放），或把除延迟到 PV 输出之后（需要按 H 广播或
+    构造除数张量）；当前均未实现。
 - RK3588 Feature↔normal / transpose / MatMul B 打包（实机验证）：
   feature_to_normal 和 normal_to_feature 在硬件转置任务可用时使用
   DPU-only task（perm `[0,1,3,2]`：Feature `[C][T]` 视为 C=8、H=C/8、W=T，
@@ -717,8 +737,12 @@ ctest --test-dir build --output-on-failure
    同步屏障；MatMul M tile 为第一个并行组，1/2/3 核实机通过）。
 3. 继续优化 RK3588 attention：当前 yolo.cpp 的 C2PSA attention 已在 NPU
    上完成（QK^T、Softmax、PV、layout、B 打包），qB 打包与 v 的 K 尾拷贝已
-   消除，但每个 head 耗时仍可优化；可进一步减少 F2N 的逐 token 任务数并
-   优化 transpose 的 B 打包任务数。
+   消除。实测 yolo26s 每个 attention 块中 probs 转置（F2N + 每 head 50 条
+   DPU 转置任务）约 0.9 ms，是最大单项；softmax 融合组约 0.5 ms，PV 1×1
+   conv 约 0.16 ms。下一步优先研究把 softmax 末尾 Div 融合进 F2N 转置（需要
+   DPU BN/EW 在转置读取下按原 query 通道缩放），或把除延迟到 PV 输出之后
+   （需要按 H 广播或构造除数张量），或减少 HCT 转置的数据搬运；head 合并
+   已评估，收益不足以支撑重构。
    仍可补齐广播 Sub、normal-A 非 32 倍数 K、Softmax 非 4 倍数 H。通道分块、
    权重打包和尺寸查询已经收进库的 host-weight `Program::conv2d` 与 `Device`
    接口，yolo.cpp 中不再保留 SoC 分支。
