@@ -318,10 +318,12 @@ std::vector<ChannelBand> make_channel_bands(std::uint32_t c) {
     for (std::uint32_t i = 0; i < count; ++i) {
         split[i] = units / count + (i < units % count ? 1u : 0u);
     }
-    // The depthwise row-sum convolution is not valid for a channel tile
-    // whose count is 24 mod 32 (observed on hardware for C = 24/56/88/120).
-    // For the three-band path choose an almost-balanced partition whose
-    // unit counts avoid that residue. C=400 (17,17,16) is unchanged.
+    // Depthwise now handles a 24-mod-32 tail by zero-padding it to a full
+    // 32-channel tile with an input copy, but that copy inserts an extra
+    // serial task and breaks the fused softmax's one-band-per-core task
+    // chain (measured ~3x slower for C=256). Keep choosing an
+    // almost-balanced partition whose unit counts avoid that residue as a
+    // fast path. C=400 (17,17,16) is unchanged.
     if (count == 3u) {
         auto bad = [](std::uint32_t u) { return u % 4u == 3u; };
         if (bad(split[0]) || bad(split[1]) || bad(split[2])) {

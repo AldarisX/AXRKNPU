@@ -255,7 +255,38 @@ std::vector<std::uint16_t> pack_depthwise_weight_fp16(
         throw Error(ErrorCode::InvalidArgument,
                     "RK3588 depthwise weight source size does not match C*K*K");
     }
-    // Native layout: [C/32 groups][tap][Cchunk].
+    // Native layout: [C/32 groups][tap][Cchunk].  A final 24-channel
+    // group is invalid on the depthwise hardware (the last group's tap
+    // stride is misread and outputs become inf/garbage).  Pad only that
+    // tail group to a full 32-channel atom with zero weights; the encoder
+    // runs the tail as a 32-channel tile using a zero-padded input tail.
+    // Other remainders keep the existing variable-chunk layout.
+    if (c % 32u == 24u) {
+        const std::uint32_t groups = (c + 31u) / 32u;
+        std::vector<std::uint16_t> dst(
+            static_cast<std::size_t>(groups) * 32u * taps, 0);
+        std::size_t pos = 0;
+        for (std::uint32_t cg = 0; cg < groups; ++cg) {
+            const std::uint32_t cbase = cg * 32u;
+            const std::uint32_t chunk = std::min<std::uint32_t>(32u, c - cbase);
+            for (std::uint32_t tap = 0; tap < taps; ++tap) {
+                for (std::uint32_t ci = 0; ci < 32u; ++ci) {
+                    if (ci < chunk) {
+                        const std::uint32_t cc = cbase + ci;
+                        dst[pos++] = f32_to_f16(
+                            src[static_cast<std::size_t>(cc) * taps + tap]);
+                    } else {
+                        dst[pos++] = 0u;
+                    }
+                }
+            }
+        }
+        if (pos != dst.size()) {
+            throw Error(ErrorCode::InvalidState,
+                        "RK3588 depthwise weight packing produced an unexpected size");
+        }
+        return dst;
+    }
     std::vector<std::uint16_t> dst(static_cast<std::size_t>(expected), 0);
     std::size_t pos = 0;
     for (std::uint32_t cg = 0; cg * 32u < c; ++cg) {

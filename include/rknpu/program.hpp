@@ -169,6 +169,10 @@ public:
     void conv2d(const Tensor& input, const Buffer& native_weight,
                 const Buffer& bias, const Tensor& output,
                 const Conv2dAttrs& attrs);
+    // Depthwise native weights must use the padded layout/size returned by
+    // Device::pack_depthwise_weight_fp16. For C%32==24 the padded 32-channel
+    // tail tile also reads up to align32(C) bias entries, so the bias buffer
+    // must cover that padding; the host-weight overloads handle both.
     // Fused dense conv + bias + optional SiLU + residual Add. The residual
     // must be an aligned FP16 Feature with the same shape as output. SiLU
     // convolutions add the residual in the final FP32->FP16 converter task and

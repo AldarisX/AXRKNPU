@@ -227,8 +227,11 @@ public:
     std::vector<std::uint16_t> pack_conv_weight_fp16(
         const std::vector<float>& src, uint32_t n, uint32_t c,
         uint32_t kernel) const;
-    // Normal [C][K][K] FP32 depthwise weights -> native FP16 layout
-    // [C/16][K*K][16]. Requires C%16==0.
+    // Normal [C][K][K] FP32 depthwise weights -> backend native FP16 layout
+    // ([C/16][K*K][16] on RK356x; [ceil(C/32)][K*K][32] on RK3588).
+    // Requires C%16==0 on RK356x and C%8==0 on RK3588. On RK3588 a
+    // C%32==24 tail group is zero-padded to a full 32-channel group, so the
+    // returned size is align32(C)*K*K.
     std::vector<std::uint16_t> pack_depthwise_weight_fp16(
         const std::vector<float>& src, uint32_t c, uint32_t kernel) const;
     // Normal [K][N] FP32 MatMul B weights -> backend native FP16 layout.

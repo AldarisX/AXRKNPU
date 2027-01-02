@@ -80,17 +80,19 @@ bool run_case(Device& device, const char* name, unsigned h, unsigned w,
         wb = device.allocate(packed.size() * 2u);
         wb.write(packed.data(), packed.size() * 2u);
     }
-    Buffer bias_buf = device.allocate(cout * sizeof(float));
+    std::vector<float> bias_host = bias;
     if (compact_c3 && direct_offset) {
         // The raw compact C=3 API takes already-shifted bias values; the
         // host-weight API applies the shift internally.
-        std::vector<float> shifted(bias);
         const float shift = device.conv_silu_bias_shift();
-        for (float& v : shifted) v += shift;
-        bias_buf.write(shifted.data(), cout * sizeof(float));
-    } else {
-        bias_buf.write(bias.data(), cout * sizeof(float));
+        for (float& v : bias_host) v += shift;
     }
+    if (depthwise && cout % 32u == 24u) {
+        // The padded 32-channel tail tile reads align32(C) bias values.
+        bias_host.resize(((cout + 31u) / 32u) * 32u, 0.0f);
+    }
+    Buffer bias_buf = device.allocate(bias_host.size() * sizeof(float));
+    bias_buf.write(bias_host.data(), bias_host.size() * sizeof(float));
 
     Tensor out = device.create_feature_tensor(
         Shape({static_cast<int>(cout), static_cast<int>(hout),
@@ -1249,6 +1251,13 @@ int main(int argc, char** argv) {
         ok = run_case(device, "raw_tiled", 32, 72, 256, 16, 3, 2, 1, false, false, false, true) && ok;
         ok = run_case(device, "raw_chan_tiled_silu", 4, 36, 768, 16, 3, 1, 1, false, true, false, true) && ok;
         ok = run_case(device, "raw_chan_tiled", 4, 36, 768, 16, 3, 1, 1, false, false, false, true) && ok;
+        ok = run_case(device, "dw24", 20, 20, 24, 24, 3, 1, 1, true, true, false) && ok;
+        ok = run_case(device, "dw24_nosilu", 20, 20, 24, 24, 3, 1, 1, true, false, false) && ok;
+        ok = run_case(device, "raw_dw24", 20, 20, 24, 24, 3, 1, 1, true, true, false, true) && ok;
+        ok = run_case(device, "dw56", 20, 20, 56, 56, 3, 1, 1, true, true, false) && ok;
+        ok = run_case(device, "dw56_k5", 20, 20, 56, 56, 5, 1, 2, true, false, false) && ok;
+        ok = run_case(device, "dw88", 20, 20, 88, 88, 3, 1, 1, true, false, false) && ok;
+        ok = run_case(device, "dw120", 20, 20, 120, 120, 3, 1, 1, true, true, false) && ok;
         ok = run_case(device, "dw80", 20, 20, 80, 80, 3, 1, 1, true, true, false) && ok;
         ok = run_case(device, "dw80_nosilu", 20, 20, 80, 80, 3, 1, 1, true, false, false) && ok;
         ok = run_case(device, "dw80_40", 40, 40, 80, 80, 3, 1, 1, true, true, false) && ok;
@@ -1309,6 +1318,7 @@ int main(int argc, char** argv) {
         ok = run_case(device, "raw_direct_offset_conv", 20, 20, 16, 32, 3, 1, 1, false, true, false, true, 0, true) && ok;
         ok = run_case(device, "raw_direct_offset_c256", 20, 20, 256, 256, 3, 1, 1, false, true, false, true, 0, true) && ok;
         ok = run_case(device, "raw_direct_offset_dw", 20, 20, 16, 16, 3, 1, 1, true, true, false, true, 0, true) && ok;
+        ok = run_case(device, "raw_direct_offset_dw24", 20, 20, 24, 24, 3, 1, 1, true, true, false, true, 0, true) && ok;
         ok = run_case(device, "raw_direct_c64n64h80", 80, 80, 64, 64, 3, 1, 1, false, true, false, true, 0, true) && ok;
         ok = run_case(device, "raw_direct_c128n128h40", 40, 40, 128, 128, 3, 1, 1, false, true, false, true, 0, true) && ok;
         ok = run_case(device, "raw_direct_s2", 80, 80, 64, 64, 3, 2, 1, false, true, false, true, 0, true) && ok;

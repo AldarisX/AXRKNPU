@@ -96,6 +96,11 @@
   部分和（与厂商策略一致）；compact C3 输入与 MatMul B 打包缓冲尺寸由
   `Device` 的尺寸查询接口给出，yolo.cpp 后端不再包含 SoC 分支或布局公式。
   depthwise 在单 band 放不下时按 32/32/16 通道 tile 拆分，共用 band 计划；
+  `C%32==24` 时尾部 24 通道组在权重中零填充为 32 通道，编码器把尾部 24 个
+  输入通道复制到 32 通道临时特征（后 8 通道保持零）后按 32 通道 tile 计算，
+  输出尾部写满 32 通道、多出的 8 通道落在 align32 的输出 padding 中；native
+  bias 缓冲需覆盖 align32(C) 个 float，host-weight 接口自动补齐权重、bias
+  和尾部输入副本。C=24/56/88/120 的回归测试已通过。
   输出平面按 8 通道 Feature 存储，要求输出 `H*W` 为 4 倍数（C3 还要求
   `W%8==0`）。C=80、C=128 等 `DATA_SIZE1` 高位按 `(C-1)&0x3f` 编码。
   多 band/tile 任务会进入并行组；融合 SiLU 时不再单独发 LUT loader 任务，
@@ -402,11 +407,12 @@
   中位/平均）：yolo11n 1.007/1.034×、yolo11s 1.007/1.017×、yolo26n
   1.001/0.999×、yolo26s 0.995/1.007×，端到端没有退化且部分模型略快。
   30 张真实图像检测类别和数量与 round77 基线全部一致，最大置信度差约 0.0025。
-  三核通道分带还会避开 `ct % 32 == 24` 的深度卷积分块：现有
-  RK3588 depthwise conv 在该余数下会读错权重（C=24/56/88/120 可复现），
-  softmax 侧改用尽量均衡但不落入该余数的分带（C=256 取 96/80/80，C=368 取
-  128/128/112；C=400 的 136/136/128 不变），并新增 C=256/368 的回归测试。
-  该 depthwise 限制本身仍存在于其他直接调用中。
+  三核通道分带仍会避开 `ct % 32 == 24` 的深度卷积分块（C=256 取
+  96/80/80，C=368 取 128/128/112，C=400 的 136/136/128 不变）。该余数的
+  depthwise 权重读取问题本轮已在 conv 中修复（见上），但补齐到 32 通道的
+  尾部任务需要额外的输入复制串行任务，会打断融合 softmax 的每 band 单链
+  并行组；实测均衡分带 C=256（88/88/80）约比避开余数慢 3×，C=368 也明显
+  变慢，因此 softmax 侧保留规避分带作为快速路径。
 - RK3588 attention head 合并与数据搬运评估（本轮实机，未改 yolo.cpp）：
   - head 合并：用独立探针对比每个 head 各调一次 softmax（3 核批提交）与合并
     为一次 `C=nh*T` softmax。`nh=2`（`C=800`）只快约 1.5%；`nh=4`
@@ -430,6 +436,12 @@
     （需要按 H 广播或构造除数张量），当前未实现。调试提示：用
     `err > maxerr` 比较会漏掉 NaN（NaN 比较为 false），验证时必须显式
     `std::isnan` 检查；此前的自定义 HCT 探针因此一度误报为通过。
+  - 跨 head 列拼接转置评估：把多个 head 的 probs 沿 query 维拼成一个
+    `[C=nh*T][H=T]` Feature 后做一次转置（C=800/1600），F2N/HCT 任务数
+    降到 1/4、单任务数据量增到 4×；与每个 head 分别转置（外层并行批次合并）
+    相比，实测 C=800 两 head 慢约 3.3%（1.132→1.170 ms），C=1600 四 head
+    慢约 2.7%（1.973→2.025 ms），因此不采用。C>1024 的临时放宽已回退，
+    仓库保持 C<=1024 的 transpose 限制。
 - RK3588 Feature↔normal / transpose / MatMul B 打包（实机验证）：
   feature_to_normal 和 normal_to_feature 在硬件转置任务可用时使用
   DPU-only task（perm `[0,1,3,2]`：Feature `[C][T]` 视为 C=8、H=C/8、W=T，
@@ -556,7 +568,8 @@ M tile、concat/split 的通道段可按 1/2/3 核并行。
   `RDMA 5014` 使用 `align_atom(N)-1`；`DPU 403c` 为
   `((N-1)<<16)|(align_atom(N)-1)`；`CNA 1024` 高位为 `(C-1)&0x3f`、低位为
   对齐后的 C。dense 权重布局为 `[N/16][C/32][tap][nchunk][cchunk]`，
-  depthwise 为 `[C/32][tap][cchunk]`，C3 为 `[N/16][tap][nchunk][8]`。
+  depthwise 为 `[C/32][tap][cchunk]`（`C%32==24` 时尾组 `cchunk=32` 零填充），
+  C3 为 `[N/16][tap][nchunk][8]`。
 - bias 走 RDMA：`DPU 4040=0x20150`、`DPU_RDMA 501c=2`、`5020=bias_addr`，
   `5044` dense 为 `0x17850`、depthwise 为 `0x17856`。
 - 融合 SiLU 的任务顺序：首层卷积任务体最前面写入整张 LUT（2×513 项）→
@@ -747,10 +760,10 @@ ctest --test-dir build --output-on-failure
    上完成（QK^T、Softmax、PV、layout、B 打包），qB 打包与 v 的 K 尾拷贝已
    消除。实测 yolo26s 每个 attention 块中 probs 转置（F2N + 每 head 50 条
    DPU 转置任务）约 0.9 ms，是最大单项；softmax 融合组约 0.5 ms，PV 1×1
-   conv 约 0.16 ms。下一步优先研究减少 HCT/F2N 转置数据搬运的其他途径（例如单次
-   feature→feature 转置、跨 head 拼接后减少任务或提高带宽），或把除延迟到
-   PV 输出之后；HCT 内启用 EW 缩放的融合已实测不可行，head 合并也已评估且
-   收益不足以支撑重构。
+   conv 约 0.16 ms。下一步优先研究减少 HCT/F2N 转置数据搬运的其他途径（例如
+   单次 feature→feature 转置或优化 HCT 的访问模式），或把除延迟到 PV 输出
+   之后；HCT 内启用 EW 缩放、跨 head 列拼接转置和 head 合并均已实测不可行
+   或不占优。
    仍可补齐广播 Sub、normal-A 非 32 倍数 K、Softmax 非 4 倍数 H。通道分块、
    权重打包和尺寸查询已经收进库的 host-weight `Program::conv2d` 与 `Device`
    接口，yolo.cpp 中不再保留 SoC 分支。

@@ -957,9 +957,22 @@ void encode_conv_host_public(Program& program, const Tensor& input,
             }
             values = &shifted;
         }
+        // A depthwise C % 32 == 24 tail is processed as a full 32-channel
+        // tile; its padded 8 output channels read 8 extra bias values that
+        // are discarded. Pad the device bias buffer so those reads stay in
+        // bounds and produce zero padding outputs.
+        std::vector<float> padded_bias;
+        std::size_t bias_count = values->size();
+        if (attrs.depthwise && n % 32 == 24 &&
+            bias_count == static_cast<std::size_t>(n)) {
+            bias_count = (static_cast<std::size_t>(n) + 31u) / 32u * 32u;
+            padded_bias.assign(bias_count, 0.0f);
+            std::copy(values->begin(), values->end(), padded_bias.begin());
+            values = &padded_bias;
+        }
         bias_buffer = detail::DeviceAccess::allocate(
-            state->device, values->size() * sizeof(float), 0);
-        bias_buffer.write(values->data(), values->size() * sizeof(float));
+            state->device, bias_count * sizeof(float), 0);
+        bias_buffer.write(values->data(), bias_count * sizeof(float));
         ProgramAccess::retain(program, bias_buffer);
     }
 

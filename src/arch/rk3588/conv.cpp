@@ -487,6 +487,11 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     }
     const bool compact_c3 = job.compact_c3;
     const bool depthwise = job.depthwise;
+    // fp16 depthwise tasks use a fixed 32-channel weight atom. A final
+    // 24-channel group is invalid on the hardware (its tap stride is
+    // misread), so process that tail as a full 32-channel tile with a
+    // zero-padded input copy and zero-padded weights.
+    const bool depthwise_tail24 = depthwise && (job.cin % 32u == 24u);
     if (compact_c3) {
         if (job.cout % 8u != 0) {
             throw Error(ErrorCode::Unsupported,
@@ -553,7 +558,8 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
             : static_cast<std::uint64_t>(job.cin) * job.h * job.w * 2u;
     const std::uint64_t weight_bytes =
         depthwise
-            ? static_cast<std::uint64_t>(job.cin) * taps * 2u
+            ? static_cast<std::uint64_t>(
+                  depthwise_tail24 ? job.cin + 8u : job.cin) * taps * 2u
             : static_cast<std::uint64_t>(job.cout) * cin_pad * taps * 2u;
     const std::uint64_t output_bytes =
         static_cast<std::uint64_t>(job.cout) * hout * wout * 2u;
@@ -599,13 +605,18 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
 
     const bool has_bias = job.bias != nullptr;
     std::uint64_t bias_addr = 0;
+    // The padded 32-channel tail tile reads 8 extra bias values that produce
+    // discarded padding outputs; require the bias buffer to cover them.
+    const std::uint64_t bias_values =
+        depthwise_tail24 ? static_cast<std::uint64_t>(job.cout + 8u)
+                         : static_cast<std::uint64_t>(job.cout);
     if (has_bias) {
-        if (!job.bias->valid() || job.bias->size_bytes() < job.cout * 4u) {
+        if (!job.bias->valid() || job.bias->size_bytes() < bias_values * 4u) {
             throw Error(ErrorCode::InvalidArgument,
                         "RK3588 convolution bias buffer is smaller than N floats");
         }
         bias_addr = checked_addr(*job.bias, "convolution bias");
-        require_region(bias_addr, job.cout * 4u, "convolution bias");
+        require_region(bias_addr, bias_values * 4u, "convolution bias");
     }
     const bool silu = job.activation == Activation::SiLU;
     if (!silu && job.activation != Activation::None) {
@@ -704,12 +715,27 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     struct Tile {
         std::uint32_t c0 = 0;
         std::uint32_t ct = 0;
+        // The 24-channel tail tile reads a 32-channel zero-padded copy of the
+        // input instead of the original feature.
+        bool tail_input = false;
     };
     std::vector<Tile> tiles;
     std::uint32_t c_effective = job.cin;  // used for band row sizing
     std::uint64_t plan_weight_bytes = weight_bytes;
     bool dense_channel_tiles = false;
-    if (depthwise) {
+    if (depthwise_tail24) {
+        // Full 32-channel groups plus a padded 32-channel tail tile. The
+        // tail tile writes 32 channels at c0 = C - 24; the logical output
+        // storage is already align32(C) for depthwise, so the extra 8
+        // channels stay inside the existing output padding.
+        const std::uint32_t full_end = job.cin - 24u;
+        for (std::uint32_t c0 = 0; c0 < full_end; c0 += 32u) {
+            tiles.push_back(Tile{c0, 32u, false});
+        }
+        tiles.push_back(Tile{job.cin - 24u, 32u, true});
+        c_effective = 32u;
+        plan_weight_bytes = 32u * taps * 2u;
+    } else if (depthwise) {
         // Depthwise tasks use 32-channel channel tiles when a single task
         // would need spatial banding; small inputs stay in one task.
         bool single_band = true;
@@ -744,6 +770,33 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     } else {
         tiles.push_back(Tile{0u, job.cout});
         c_effective = job.cin;
+    }
+
+    // The padded tail tile reads a private 32-channel copy of the last 24
+    // input channels plus 8 zero channels. The real channels are refreshed
+    // by a device copy before every invocation; the zero tail is initialized
+    // once here.
+    Buffer tail_input;
+    std::uint64_t tail_input_addr = 0;
+    if (depthwise_tail24) {
+        const std::uint64_t plane_bytes =
+            static_cast<std::uint64_t>(job.h) * job.w * 16u;
+        const std::uint64_t temp_bytes = 4u * plane_bytes;
+        if (temp_bytes > kAddressLimit) {
+            throw Error(ErrorCode::Unsupported,
+                        "RK3588 convolution padded tail input is too large");
+        }
+        tail_input = DeviceAccess::allocate(
+            device, static_cast<std::size_t>(temp_bytes), 0);
+        tail_input_addr =
+            checked_addr(tail_input, "convolution padded tail input");
+        require_region(tail_input_addr, temp_bytes,
+                       "convolution padded tail input");
+        ProgramAccess::retain(program, tail_input);
+        std::vector<std::uint8_t> zeros(static_cast<std::size_t>(plane_bytes),
+                                        0u);
+        tail_input.write(zeros.data(), zeros.size(),
+                         static_cast<std::size_t>(3u * plane_bytes));
     }
 
     std::uint32_t weight_req = 1u;
@@ -983,8 +1036,14 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
             if (depthwise) {
                 const std::uint64_t input_plane_bytes =
                     static_cast<std::uint64_t>(job.h) * job.w * 16u;
-                in_ptr += static_cast<std::uint64_t>(tile.c0 / 8u) *
-                          input_plane_bytes;
+                if (tile.tail_input) {
+                    in_ptr = tail_input_addr +
+                             static_cast<std::uint64_t>(band.in_start) *
+                                 job.w * 16u;
+                } else {
+                    in_ptr += static_cast<std::uint64_t>(tile.c0 / 8u) *
+                              input_plane_bytes;
+                }
                 weight_ptr += static_cast<std::uint64_t>(tile.c0) * taps * 2u;
                 bias_ptr += static_cast<std::uint64_t>(tile.c0) * 4u;
                 const std::uint64_t out_channel_bytes =
@@ -1036,6 +1095,26 @@ void encode_conv2d(Program& program, const Conv2dJob& job) {
     }
 
     };
+
+    if (depthwise_tail24) {
+        // The copy must precede every convolution task on a core. Inside an
+        // already-open parallel group a single serial copy cannot be ordered
+        // per band, so reject that context rather than racing the tail read.
+        if (ProgramAccess::state(program).active_parallel_group != 0u) {
+            throw Error(ErrorCode::Unsupported,
+                        "RK3588 padded depthwise tail cannot be emitted inside an active parallel group");
+        }
+        // Refresh the real 24 tail channels before any convolution task reads
+        // the private padded input. The copy is a serial DPU task; the
+        // convolution tasks follow it in program order and on the same core
+        // chain or in a later barrier-separated parallel group.
+        const std::uint64_t plane_bytes =
+            static_cast<std::uint64_t>(job.h) * job.w * 16u;
+        const std::uint64_t tail_c0 = job.cin - 24u;
+        append_feature_copy(program, *job.input,
+                            (tail_c0 / 8u) * plane_bytes, tail_input, 0u,
+                            job.h, job.w, 24u);
+    }
 
     const std::size_t task_count = plan.bands.size() * tiles.size();
     const bool can_begin_direct = ProgramAccess::can_begin_parallel(program);
